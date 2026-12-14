@@ -2,9 +2,9 @@
 //! row (archive, settle, pin, tags, modes and the like), the event type and the updated thread
 //! payload the original builds in its `updatedThread` and `eventType` switches (ADR-046).
 //! `scripts/check-thread-updates.mjs` runs those very source lines against this port.
-//! Left to the original: snooze (ADR-034), pull request links and watches, metadata update with
+//! Left to the original: snooze (ADR-034), pull request watches, metadata update with
 //! `limitRecovery` or `linkedPullRequest`,
-//! workspace move, title regeneration, and every command that needs projection reads first.
+//! workspace move, and every command that needs projection reads first.
 #![allow(dead_code)] // no caller until the dispatch loop exists (ADR-046)
 
 use codec_rs::js::js_trim;
@@ -50,6 +50,29 @@ fn without_watch(link: &Value) -> Value {
         rest.insert("endedWatch".into(), watch);
     }
     Value::Object(rest)
+}
+
+/// `withPullRequestWatch`.
+fn with_watch(link: &Value, watch: Option<Value>) -> Value {
+    let Some(watch) = watch else { return without_watch(link) };
+    let mut rest = link.as_object().cloned().unwrap_or_default();
+    rest.remove("watch");
+    rest.remove("endedWatch");
+    rest.insert("watch".into(), watch);
+    Value::Object(rest)
+}
+
+/// `withUntil`: only the agent sets `until`; "checks" is the default and is stored as no key.
+fn with_until(watch: Value, until: Option<&str>) -> Value {
+    let current = watch.get("until").and_then(Value::as_str).unwrap_or("checks");
+    let Some(until) = until.filter(|u| *u != current) else { return watch };
+    let mut watch = watch;
+    if until == "merged" {
+        watch["until"] = json!(until);
+    } else if let Some(o) = watch.as_object_mut() {
+        o.remove("until");
+    }
+    watch
 }
 
 fn unwatch_pull_requests(thread: &mut Map<String, Value>) {
@@ -345,6 +368,23 @@ pub fn plan_thread_update(command: &Value, thread: &Value, now_millis: i64, ctx:
             t.insert("updatedAt".into(), now);
             "thread.metadata-updated"
         }
+        "thread.title.regeneration.complete" => {
+            if t.get("titleRegeneration").and_then(|r| r.get("requestId")) == command.get("requestId") {
+                if let Some(title) = command_str("title") {
+                    t.insert("title".into(), title);
+                    t.insert("titleRenamed".into(), Value::Bool(false));
+                }
+                if let Some(outcome) = command.get("outcome").and_then(Value::as_object) {
+                    let mut completed = outcome.clone();
+                    completed.insert("requestId".into(), command["requestId"].clone());
+                    completed.insert("completedAt".into(), now.clone());
+                    t.insert("lastTitleRegeneration".into(), Value::Object(completed));
+                }
+                t.insert("titleRegeneration".into(), Value::Null);
+                t.insert("updatedAt".into(), now);
+            }
+            "thread.metadata-updated"
+        }
         // Dispatch declines legacy single links, branch pull requests and other hosts' URLs first.
         kind @ ("thread.pull-request.link" | "thread.pull-request.unlink") => {
             use crate::projection_writer::{pull_request_key, pull_request_repository};
@@ -406,6 +446,89 @@ pub fn plan_thread_update(command: &Value, thread: &Value, now_millis: i64, ctx:
             };
             t.insert("pullRequests".into(), Value::Array(pull_requests));
             t.insert("linkedPullRequest".into(), Value::Null);
+            t.insert("updatedAt".into(), now);
+            "thread.pull-request-synced"
+        }
+        // Dispatch declines legacy single links, branch pull requests and other hosts' URLs first.
+        "thread.pull-request.watch" => {
+            use crate::projection_writer::{pull_request_key, pull_request_repository};
+            let links = t.get("pullRequests").and_then(Value::as_array).cloned().unwrap_or_default();
+            let (host, repository) = pull_request_repository(command)?;
+            let key = pull_request_key(command)?;
+            let watching = command["watching"].as_bool()?;
+            let same = |link: &Value| pull_request_key(link).as_deref() == Some(key.as_str());
+            let visible = |link: &Value| link["source"] != "stack-dismissed" && same(link);
+            let held = |link: &Value| link.get("watch").filter(|w| !w.is_null()).cloned();
+            let unchanged = Some(("thread.pull-request-synced", Value::Object(t.clone())));
+            if watching
+                && let Some(expected) = command.get("expectedEndedWatch")
+                && let Some(current) = links.iter().find(|l| visible(l))
+                && held(current).is_none()
+                && current["endedWatch"].get("startedAt").unwrap_or(&Value::Null) != expected
+            {
+                return unchanged;
+            }
+            let dismissed = links.iter().find(|l| same(l)).cloned();
+            let mut next = links.clone();
+            let mut linked_now = false;
+            if watching && let Some(new) = command.get("link") && !links.iter().any(&visible) {
+                let mut link = json!({ "host": host, "repository": repository, "number": command["number"], "url": new["url"], "source": new["source"] });
+                let web = new.get("repositoryWebUrl").or_else(|| dismissed.as_ref().and_then(|d| d.get("repositoryWebUrl")));
+                if let Some(web) = web {
+                    link["repositoryWebUrl"] = web.clone();
+                }
+                for (k, v) in [("linkedAt", now.clone()), ("snapshot", Value::Null), ("stack", Value::Null)] {
+                    link[k] = v;
+                }
+                if let Some(ended) = dismissed.as_ref().and_then(|d| d.get("endedWatch")).filter(|w| w.as_object().is_some()) {
+                    link["endedWatch"] = ended.clone();
+                }
+                next.retain(|l| !same(l));
+                next.push(link);
+                linked_now = true;
+            }
+            let Some(index) = next.iter().position(&visible) else { return unchanged };
+            let existing = &next[index];
+            let watch = if !watching {
+                None
+            } else {
+                let fresh_or_held = held(existing).unwrap_or_else(|| {
+                    let ended = existing.get("endedWatch").filter(|w| w.as_object().is_some());
+                    let from_ended = |field: &str| ended.and_then(|e| e.get(field)).cloned();
+                    let mut w = Map::new();
+                    for (field, initial) in [("headSha", Value::Null), ("failedChecks", json!([])), ("passed", json!(false)), ("passedChecks", json!([])), ("conflicting", json!(false))] {
+                        w.insert(field.into(), from_ended(field).unwrap_or(initial));
+                    }
+                    for field in ["rebaseRequired", "owedChecks", "awaitingApproval", "approvalAnnounced", "checksAwaitedSince"] {
+                        if let Some(v) = from_ended(field) {
+                            w.insert(field.into(), v);
+                        }
+                    }
+                    w.insert("awaitingBaseline".into(), ended.map_or(json!("all"), |_| from_ended("awaitingBaseline").unwrap_or(Value::Null)));
+                    if w["awaitingBaseline"].is_null() {
+                        w.remove("awaitingBaseline");
+                    }
+                    let pending = match command.get("checksPending") {
+                        Some(v) => v.as_bool().unwrap_or(false),
+                        None => existing["snapshot"]["checksState"] == "pending" || ended.is_some_and(|e| e["checksPending"] == true),
+                    };
+                    if pending {
+                        w.insert("checksPending".into(), json!(true));
+                    }
+                    w.insert("startedAt".into(), now.clone());
+                    w.insert("remarksThrough".into(), now.clone());
+                    w.insert("remarkIds".into(), json!([]));
+                    w.insert("wakes".into(), json!(0));
+                    Value::Object(w)
+                });
+                Some(with_until(fresh_or_held, command.get("until").and_then(Value::as_str)))
+            };
+            if watch == held(existing) && !linked_now {
+                return unchanged;
+            }
+            let mut pull_requests = next.clone();
+            pull_requests[index] = with_watch(&next[index], watch);
+            t.insert("pullRequests".into(), Value::Array(pull_requests));
             t.insert("updatedAt".into(), now);
             "thread.pull-request-synced"
         }

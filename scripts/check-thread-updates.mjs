@@ -44,9 +44,22 @@ const commands = [
   { command: c("thread.runtime-mode.set", { runtimeMode: "approval-required" }) }, { command: c("thread.interaction-mode.set", { interactionMode: "plan" }) },
   { command: c("thread.model-selection.set", { modelSelection: { instanceId: "codex", model: "m" } }) }, { command: c("thread.model-selection.set", { modelSelection: { instanceId: "claude", model: "m" } }) },
   { command: c("provider.switch", { modelSelection: { instanceId: "codex", model: "m" } }) },
+  ...[
+    { requestId: "stale", title: "Ignore stale completion", outcome: { status: "renamed" } },
+    { requestId: "r", title: "Generated title", outcome: { status: "renamed" } },
+    { requestId: "r", title: "T", outcome: { status: "unchanged" } },
+    { requestId: "r", outcome: { status: "failed", message: "No title generated." } },
+    { requestId: "r" },
+  ].map(extra => ({ command: c("thread.title.regeneration.complete", extra) })),
 ];
 const cases = [];
 for (const thread of picked) for (const { command, ...extra } of commands) cases.push({ command, thread, now: NOW, ...extra });
+for (const extra of [{ requestId: "r" }, { requestId: "r", title: "Generated title" }]) {
+  cases.push({ command: c("thread.title.regeneration.complete", extra), thread: { ...base,
+    titleRegeneration: { requestId: "r", startedAt: A },
+    lastTitleRegeneration: { requestId: "previous", status: "failed", message: "Keep previous result", completedAt: A },
+  }, now: NOW });
+}
 const results = run(cases);
 cases.forEach((x, i) => (x.result = results[i]));
 console.log(`${cases.length} cases over ${picked.length} threads, ${new Set(results.map((r) => r.eventType)).size} event types`);

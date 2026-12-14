@@ -50,10 +50,11 @@ pub struct Dispatched {
     pub replayed: bool,
 }
 
-pub const FLAG_COMMANDS: [&str; 20] = [
+pub const FLAG_COMMANDS: [&str; 22] = [
     "thread.archive", "thread.settle", "thread.unarchive", "thread.unsettle", "thread.auto-settle.set", "thread.pin", "thread.unpin", "thread.pin.reorder",
     "thread.active.reorder", "thread.tag.set", "thread.interaction-mode.set", "thread.mark-unread", "thread.runtime-mode.set", "thread.tool-overrides.set",
     "thread.metadata.update", "thread.visit", "thread.issue.link", "thread.issue.unlink", "thread.pull-request.link", "thread.pull-request.unlink",
+    "thread.title.regeneration.complete", "thread.pull-request.watch",
 ];
 
 /// A caller's `DispatchModeLimit` (MCP tools). The administrator's ceiling is not ported (ADR-031).
@@ -192,6 +193,22 @@ fn refusal(db: &Connection, command: &Value, thread: &Value) -> Result<Option<St
             return Ok(Some(format!("Thread {id} is no longer empty.")));
         }
     }
+    if kind == "thread.pull-request.watch" && command["watching"] == true {
+        if thread["lineage"]["relationshipToParent"] == "subagent" && thread["creationSource"] == "provider" {
+            return Err(DispatchError::Declined("subagent thread"));
+        }
+        if thread["settledOverride"] == "settled" || set("settledAt") || set("archivedAt") {
+            return Ok(Some(format!("Thread {id} is settled or archived and cannot watch pull requests.")));
+        }
+        // Child tasks report to their parent, which owns PR monitoring.
+        if thread["lineage"]["relationshipToParent"] == "subagent" {
+            return Ok(Some(format!("Thread {id} is a subagent; its parent thread watches pull requests.")));
+        }
+        // Agent watches use the latest executed run to catch calls racing Stop.
+        if command["link"]["source"] == "agent" && stopped_latest_run(db, id)? {
+            return Ok(Some(format!("Thread {id} was stopped.")));
+        }
+    }
     if kind == "thread.archive" && set("archivedAt") {
         return Ok(Some(format!("Thread {id} is already archived.")));
     }
@@ -212,6 +229,30 @@ fn refusal(db: &Connection, command: &Value, thread: &Value) -> Result<Option<St
         return Ok(Some(format!("Thread {id} is not active and cannot be reordered.")));
     }
     Ok(None)
+}
+
+/// `latestExecutedRun` and `hasRunInterruptRequest`: the thread's latest run that ran has a Stop request.
+fn stopped_latest_run(db: &Connection, thread_id: &str) -> Result<bool, DispatchError> {
+    let end = |run: &Value| run["completedAt"].as_str().filter(|t| !t.is_empty()).map_or(f64::INFINITY, codec_rs::schema::date_time_utc::date_parse);
+    let mut latest: Option<Value> = None;
+    for run in payloads(db, "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1 ORDER BY ordinal ASC, rowid ASC", [thread_id])? {
+        if run["status"] == "queued" || (run["status"] == "cancelled" && run["startedAt"].is_null()) {
+            continue;
+        }
+        let after = |other: &Value| if end(&run) == end(other) { run["ordinal"].as_f64() > other["ordinal"].as_f64() } else { end(&run) > end(other) };
+        if latest.as_ref().is_none_or(after) {
+            latest = Some(run);
+        }
+    }
+    let Some(run_id) = latest.as_ref().and_then(|r| r["id"].as_str()) else { return Ok(false) };
+    db.query_row(
+        "SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 AND run_id = ?2 AND type = 'run_interrupt_request' AND status <> 'cancelled' LIMIT 1",
+        [thread_id, run_id],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|found| found.is_some())
+    .map_err(sql_failure)
 }
 
 /// `replayCommandReceipt`.
@@ -602,14 +643,16 @@ fn mutate<'a>(
             return Err(DispatchError::Declined("session detach"));
         }
     }
-    if kind == "thread.pull-request.link" || kind == "thread.pull-request.unlink" {
+    if kind == "thread.pull-request.link" || kind == "thread.pull-request.unlink" || kind == "thread.pull-request.watch" {
         // shortcut: pull request identity reads URLs through every host's parser; only GitHub's
         // (and URL-less keys) is ported, and legacy single links read the legacy key rules. Port
         // the rest with the source-control hosts (cut-over phase 4).
         let set = |key: &str| thread.get(key).is_some_and(|v| !v.is_null());
         let other_host = |l: &Value| crate::projection_writer::pull_request_key(l).is_none();
         let links = thread.get("pullRequests").map(|l| l.as_array().ok_or(DispatchError::Declined("pull requests")).map(|a| a.iter().any(other_host))).transpose()?;
-        if set("linkedPullRequest") || set("branchPullRequest") || links.unwrap_or(false) || other_host(command) {
+        // A watch carries its link's URL apart from the key.
+        let link_host = |c: &Value| c.get("link").is_some_and(|l| other_host(&json!({ "host": c["host"], "repository": c["repository"], "url": l["url"] })));
+        if set("linkedPullRequest") || set("branchPullRequest") || links.unwrap_or(false) || other_host(command) || link_host(command) {
             return Err(DispatchError::Declined("pull request host"));
         }
     }
@@ -706,13 +749,13 @@ fn mutate<'a>(
         "id": next_id()?, "type": event_type, "threadId": thread_id, "providerInstanceId": updated["providerInstanceId"],
         "occurredAt": now, "payload": updated,
     }));
-    if kind == "thread.metadata.update" {
+    if kind == "thread.metadata.update" || kind == "thread.title.regeneration.complete" {
         // Queued even while no session is live: it runs after any in-flight turn start publishes one.
         if updated["title"] != thread["title"] {
             let id = format!("effect:{command_id}:provider-session.apply-thread-title");
             effects.push(json!({ "id": id, "commandId": command_id, "threadId": thread_id, "request": { "type": "provider-session.apply-thread-title", "title": updated["title"] } }));
         }
-        if command["regenerateTitle"] == true {
+        if kind == "thread.metadata.update" && command["regenerateTitle"] == true {
             let id = format!("effect:{command_id}:thread-title.generate");
             effects.push(json!({ "id": id, "commandId": command_id, "threadId": thread_id, "request": { "type": "thread-title.generate", "kind": { "type": "regenerate" } } }));
         }

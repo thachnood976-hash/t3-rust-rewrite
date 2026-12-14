@@ -19,7 +19,7 @@ const cmd = (type, threadId, extra = {}) => ({ type, commandId: `c${++n}`, threa
 const create = (threadId) => cmd("thread.create", threadId, { projectId: "project-1", title: threadId, modelSelection, runtimeMode: "full-access", interactionMode: "default", branch: null, worktreePath: null, createdBy: "user", creationSource: "web" });
 
 // Setup, original only: threads in the states the checks need.
-const threads = ["t-plain", "t-pinned", "t-settled", "t-archived", "t-deleted", "t-tagged", "t-settled-2", "t-busy", "t-queued", "t-cohort", "t-prep", "t-link", "t-queue2", "t-ask", "t-block", "t-typed", "t-wake", "t-tool", "t-cohort2", "t-bg", "t-bg-sub", "t-bg-aw", "t-bg-free", "t-bg-rb", "t-bg-tool", "t-att", "t-cohort3", "t-acp", "t-req", "t-msg", "t-pr", "t-legacy"];
+const threads = ["t-plain", "t-pinned", "t-settled", "t-archived", "t-deleted", "t-tagged", "t-settled-2", "t-busy", "t-queued", "t-cohort", "t-prep", "t-link", "t-queue2", "t-ask", "t-block", "t-typed", "t-wake", "t-tool", "t-cohort2", "t-bg", "t-bg-sub", "t-bg-aw", "t-bg-free", "t-bg-rb", "t-bg-tool", "t-att", "t-cohort3", "t-acp", "t-req", "t-msg", "t-pr", "t-legacy", "t-pw", "t-stop", "t-stop-cancelled", "t-stop-old"];
 const setup = [
   ...threads.map(create),
   cmd("thread.pin", "t-pinned", { orderKey: "a0" }),
@@ -158,6 +158,11 @@ const providerThread = (threadId, id, tasks) => ({ id: `ev-${id}`, type: "provid
   payload: { id, driver: "codex", providerInstanceId: modelSelection.instanceId, providerSessionId: null, appThreadId: threadId, ownerNodeId: null, nativeThreadRef: null, nativeConversationHeadRef: null, status: "idle", firstRunOrdinal: 1, lastRunOrdinal: 1, handoffIds: [], forkedFrom: null, pendingBackgroundTasks: tasks, createdAt: T, updatedAt: T } });
 const bg = (threadId, events) => seed.push({ commandId: `seed-${threadId}`, threadId, commandType: "run.start", acceptedAt: T, now: T, effects: [], events });
 bg("t-bg", [item("t-bg", "item-bg", null, 1, { type: "command_execution", status: "running", input: "npm run dev" }), subagentItem("t-bg", "item-bg2", null, 2, "provider_native")]);
+// Stop requests: the latest executed run's counts, a cancelled request and an older run's do not.
+const stopItem = (t, id, runId, ordinal, status) => item(t, id, runId, ordinal, { type: "run_interrupt_request", status, message: "Stop", completedAt: status === "cancelled" ? null : T });
+bg("t-stop", [runEvent("t-stop", "run-st1", 1, T), stopItem("t-stop", "item-st1", "run-st1", 1, "completed")]);
+bg("t-stop-cancelled", [runEvent("t-stop-cancelled", "run-sc1", 1, T), stopItem("t-stop-cancelled", "item-sc1", "run-sc1", 1, "cancelled")]);
+bg("t-stop-old", [runEvent("t-stop-old", "run-so1", 1, T), stopItem("t-stop-old", "item-so1", "run-so1", 1, "completed"), runEvent("t-stop-old", "run-so2", 2, null)]);
 bg("t-bg-sub", [runEvent("t-bg-sub", "run-bs", 1, T), subagentItem("t-bg-sub", "item-bs", "run-bs", 1, "provider_native")]);
 bg("t-bg-tool", [runEvent("t-bg-tool", "run-bt", 1, T), item("t-bg-tool", "item-bt", "run-bt", 1, { type: "dynamic_tool", status: "running", toolName: "build", input: {} })]);
 bg("t-bg-aw", [runEvent("t-bg-aw", "run-ba", 1, T), providerThread("t-bg-aw", "pt-ba", [{ taskId: "task-free", kind: "command" }, { taskId: "task-aw", kind: "command", awaited: true }])]);
@@ -199,6 +204,23 @@ bg("t-bg-rb", [rolledBack, subagentItem("t-bg-rb", "item-br", "run-br1", 1, "pro
   ];
   seed.push({ commandId: "seed-pr", threadId: "t-pr", commandType: "thread.pull-request.link", acceptedAt: T, now: T, effects: [],
     events: [{ id: "ev-seed-pr", type: "thread.pull-request-synced", threadId: "t-pr", providerInstanceId: modelSelection.instanceId, occurredAt: T, payload: { ...stored, pullRequests } }] });
+}
+// Links for the watch commands: plain, watching (until checks and merged), a finished watch to restore,
+// a dismissed link with a finished watch and a web URL, a link whose snapshot has checks pending.
+{
+  const db = new DatabaseSync(dbA, { readOnly: true });
+  const stored = JSON.parse(db.prepare("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = 't-pw'").get().payload_json);
+  db.close();
+  const W = (head, extra = {}) => ({ startedAt: T, headSha: head, failedChecks: [], passed: false, passedChecks: [], remarksThrough: T, remarkIds: [], conflicting: false, wakes: 0, awaitingBaseline: "all", ...extra });
+  const pr = (repository, number, source, extra = {}) => ({ host: "github.com", repository, number, url: `https://github.com/${repository}/pull/${number}`, source, linkedAt: T, snapshot: null, stack: null, ...extra });
+  const ended = W("old", { failedChecks: ["lint"], passed: true, passedChecks: ["build"], conflicting: true, rebaseRequired: true, awaitingBaseline: "checks", owedChecks: ["lint"], checksPending: true, checksAwaitedSince: T });
+  const pullRequests = [
+    pr("owner/a", 1, "manual"), pr("owner/b", 2, "manual", { watch: W("w2") }), pr("owner/c", 3, "manual", { watch: W("w3", { until: "merged" }) }),
+    pr("owner/d", 4, "manual", { endedWatch: ended }), pr("owner/e", 5, "stack-dismissed", { endedWatch: W("old5"), repositoryWebUrl: "https://github.com/owner/e" }),
+    pr("owner/f", 6, "manual", { snapshot: { state: "open", title: "T", headBranch: "f1", baseBranch: "main", isDraft: false, updatedAt: null, syncedAt: T, checksState: "pending" } }), pr("owner/g", 7, "manual", { endedWatch: W("old7", { checksPending: true }) }),
+  ];
+  seed.push({ commandId: "seed-pw", threadId: "t-pw", commandType: "thread.pull-request.link", acceptedAt: T, now: T, effects: [],
+    events: [{ id: "ev-seed-pw", type: "thread.pull-request-synced", threadId: "t-pw", providerInstanceId: modelSelection.instanceId, occurredAt: T, payload: { ...stored, pullRequests } }] });
 }
 const committed = await commit(dbA, seed);
 if (committed.some((r) => r.error)) console.log("run seeding failed:", JSON.stringify(committed.filter((r) => r.error)));
@@ -273,6 +295,41 @@ checks.push(meta("t-settled-2", { title: "Renamed" }), meta("t-settled-2", { tit
     ["unlink", "t-plain", "github", "github.com", "o/r", "1"], ["link", "t-deleted", "github", "github.com", "o/r", "1"]]
     .map(([op, t, tracker, host, scope, key]) => cmd(`thread.issue.${op}`, t, { tracker, host, scope, key,
       ...(op === "link" ? { projectId: "project-1", url: `https://${host}/${scope}/issues/${key}`, displayKey: `#${key}`, title: `Issue ${key}`, source: key === "13" ? "agent" : "manual" } : {}) })), meta("t-archived", { title: "Archived rename" }), meta("t-acp", {}));
+// Title generation completions race newer requests and manual renames; only the current request
+// may change the title or clear the pending request. Its provider-title effect is queued only on change.
+const titleRequest = extra => meta("t-title", { regenerateTitle: true, ...extra });
+const titleComplete = (requestId, extra = {}, thread = "t-title") => cmd("thread.title.regeneration.complete", thread, { requestId, ...extra });
+const titleA = titleRequest({ title: "Manual title" }), titleB = titleRequest({}), titleC = titleRequest({}), titleD = titleRequest({});
+const titleE = titleRequest({}), titleF = titleRequest({}), titleG = titleRequest({});
+const completeA = titleComplete(titleA.commandId, { title: "Generated title", outcome: { status: "renamed" } });
+checks.push(create("t-title"), titleA, titleComplete("stale", { title: "Ignore stale title" }), completeA, { ...completeA },
+  titleComplete(titleA.commandId, { title: "Ignore completed request" }), titleB,
+  titleComplete(titleB.commandId, { outcome: { status: "failed", message: "No title generated." } }), titleC,
+  titleComplete(titleC.commandId, { title: "Generated title", outcome: { status: "unchanged" } }), titleD, titleComplete(titleD.commandId),
+  titleE, titleF, titleComplete(titleE.commandId, { title: "Ignore older generation" }),
+  titleComplete(titleF.commandId, { title: "Newest title", outcome: { status: "renamed" } }), titleG,
+  meta("t-title", { title: "User override" }), titleComplete(titleG.commandId, { title: "Ignore after manual rename" }),
+  titleComplete("stale", {}, "t-archived"), titleComplete("stale", {}, "t-deleted"));
+// Pull request watches: start (fresh, again, until merged, back to checks), stop, restore from a finished
+// watch (checks pending from the caller, the snapshot, or the finished watch), the caller's expectation of
+// the finished watch, a dismissed link brought back, a link made by the watch, no link to watch, spellings
+// of the key, and the refusals (settled or archived, stopped agent watches).
+const watch = (t, number, repository, extra = {}) => cmd("thread.pull-request.watch", t, { host: "github.com", repository, number, watching: true, ...extra });
+const newLink = { url: "https://github.com/owner/h/pull/8", source: "agent", repositoryWebUrl: "https://github.com/owner/h" };
+checks.push(watch("t-pw", 1, "owner/a"), watch("t-pw", 1, "owner/a"), watch("t-pw", 1, "owner/a", { until: "merged" }), watch("t-pw", 1, "owner/a", { until: "merged" }), watch("t-pw", 1, "owner/a", { until: "checks" }),
+  watch("t-pw", 1, "owner/a", { watching: false }), watch("t-pw", 1, "owner/a", { watching: false }),
+  watch("t-pw", 2, "owner/b", { until: "checks" }), watch("t-pw", 2, "owner/b", { watching: false, until: "merged" }), watch("t-pw", 3, "owner/c", { until: "checks" }), watch("t-pw", 3, "owner/c", { until: "merged" }),
+  watch("t-pw", 4, "owner/d", { expectedEndedWatch: "2020-01-01T00:00:00.000Z" }), watch("t-pw", 4, "owner/d", { expectedEndedWatch: null }), watch("t-pw", 4, "owner/d", { expectedEndedWatch: T, checksPending: false }),
+  watch("t-pw", 6, "owner/f"), watch("t-pw", 7, "owner/g", { checksPending: false, expectedEndedWatch: T }), watch("t-pw", 5, "owner/e", { expectedEndedWatch: "2020-01-01T00:00:00.000Z" }),
+  watch("t-pw", 5, "owner/e"), watch("t-pw", 5, "owner/e", { link: { url: "https://github.com/owner/e/pull/5", source: "manual" } }),
+  watch("t-pw", 8, "owner/h"), watch("t-pw", 8, "owner/h", { watching: false, link: newLink }), watch("t-pw", 8, "owner/h", { link: newLink, checksPending: true, until: "merged" }), watch("t-pw", 8, "owner/h", { link: newLink }),
+  watch("t-pw", 9, "owner/i", { link: { url: "https://github.com/owner/i/pull/9", source: "manual" } }), watch("t-pw", 1, "Owner/A", { host: "GitHub.com" }), watch("t-pw", 1, "owner/a", { host: " github.com ", watching: false }),
+  watch("t-settled-2", 1, "owner/a"), watch("t-settled-2", 1, "owner/a", { watching: false }), watch("t-deleted", 1, "owner/a"), watch("t-archived", 1, "owner/a", { watching: false }),
+  watch("t-stop", 1, "owner/a", { link: { url: "https://github.com/owner/a/pull/1", source: "agent" } }), watch("t-stop", 1, "owner/a", { link: { url: "https://github.com/owner/a/pull/1", source: "manual" } }),
+  watch("t-stop-cancelled", 1, "owner/a", { link: { url: "https://github.com/owner/a/pull/1", source: "agent" } }), watch("t-stop-old", 1, "owner/a", { link: { url: "https://github.com/owner/a/pull/1", source: "agent" } }),
+  watch("t-plain", 1, "owner/a", { link: { url: "https://github.com/owner/a/pull/1", source: "agent" } }),
+  // Archived but not settled: archive ends the watches, and only a stop is still allowed.
+  cmd("thread.archive", "t-pw"), watch("t-pw", 1, "owner/a"), watch("t-pw", 2, "owner/b", { watching: false }));
 // A caller's mode limit (MCP tools) is rechecked against the thread's modes after the receipt check;
 // its refusal records no receipt, so the same command passes once the limit allows it.
 const limited = (t, runtimeMode, interactionMode, id) => ({ ...cmd("thread.tag.set", t, { tag: "limit", tagged: true }), ...(id ? { commandId: id } : {}), limit: { runtimeMode, interactionMode } });
@@ -355,6 +412,8 @@ const dbC = join(dir, "probe.sqlite");
 copyFileSync(dbB, dbC);
 const probes = [cmd("thread.pull-request.link", "t-settled-2", { host: "gitlab.com", repository: "g/r", number: 1, url: "https://gitlab.com/g/r/-/merge_requests/1", source: "manual" }),
   cmd("thread.pull-request.unlink", "t-legacy", { host: "github.com", repository: "o/legacy", number: 3 }), meta("t-settled-2", { continuation: { messageId: "m-c", text: "go" } }), meta("t-settled-2", { limitRecovery: null }), meta("t-settled-2", { linkedPullRequest: null }), meta("t-acp", { worktreePath: "/moved" }), mode("t-acp", "auto"), tools("t-acp", { skills: { review: false } }), cmd("thread.settle", "t-missing"), cmd("thread.delete", "t-att"), { ...create("t-new3"), initialMessage: { messageId: "m-1", text: "hi", attachments: [] } }];
+probes.push(watch("t-pw", 10, "g/r", { host: "gitlab.com", watching: false, link: { url: "https://gitlab.com/g/r/-/merge_requests/10", source: "manual" } }), watch("t-pw", 11, "owner/k", { watching: false, link: { url: "https://git.example.com/owner/k/pull/11", source: "manual" } }),
+  watch("t-legacy", 3, "o/legacy"));
 const probed = rustRun(dbC, "probe", probes.map((command) => ({ command, eventIds: ["unused"], eventTimes: [], receiptTime: Date.parse(T) })));
 const notDeclined = probed.filter((r) => !r.declined);
 if (notDeclined.length || J(dump(dbC)) !== J(b)) { bad++; console.log(`probes: ${notDeclined.length} of ${probes.length} not declined, database ${J(dump(dbC)) === J(b) ? "unchanged" : "CHANGED"}: ${J(probed)}`); }
