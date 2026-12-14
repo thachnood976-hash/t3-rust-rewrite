@@ -60,6 +60,11 @@ for (const extra of [{ requestId: "r" }, { requestId: "r", title: "Generated tit
     lastTitleRegeneration: { requestId: "previous", status: "failed", message: "Keep previous result", completedAt: A },
   }, now: NOW });
 }
+// Workspace moves: whether the move changed the workspace (dispatch decides) decides what else is reset.
+const moved = [{ ...base }, { ...base, projectId: "p1", worktreePath: "/w", branch: "feat", branchPullRequest: { number: 1 } }];
+for (const workspaceChanged of [true, false]) for (const thread of moved) for (const worktreePath of [null, "/w2"]) {
+  cases.push({ command: c("thread.workspace.move", { projectId: "p2", worktreePath }), thread, now: NOW, workspaceChanged });
+}
 const results = run(cases);
 cases.forEach((x, i) => (x.result = results[i]));
 console.log(`${cases.length} cases over ${picked.length} threads, ${new Set(results.map((r) => r.eventType)).size} event types`);

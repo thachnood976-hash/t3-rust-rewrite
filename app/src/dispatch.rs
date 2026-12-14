@@ -53,11 +53,11 @@ pub struct Dispatched {
     pub replayed: bool,
 }
 
-pub const FLAG_COMMANDS: [&str; 23] = [
+pub const FLAG_COMMANDS: [&str; 24] = [
     "thread.archive", "thread.settle", "thread.unarchive", "thread.unsettle", "thread.auto-settle.set", "thread.pin", "thread.unpin", "thread.pin.reorder",
     "thread.active.reorder", "thread.tag.set", "thread.interaction-mode.set", "thread.mark-unread", "thread.runtime-mode.set", "thread.tool-overrides.set",
     "thread.metadata.update", "thread.visit", "thread.issue.link", "thread.issue.unlink", "thread.pull-request.link", "thread.pull-request.unlink",
-    "thread.title.regeneration.complete", "thread.pull-request.watch", "thread.user-input.dismiss",
+    "thread.title.regeneration.complete", "thread.pull-request.watch", "thread.user-input.dismiss", "thread.workspace.move",
 ];
 
 /// A caller's `DispatchModeLimit` (MCP tools). The administrator's ceiling is not ported (ADR-031).
@@ -667,6 +667,18 @@ fn mutate<'a>(
             return Err(DispatchError::Declined("pull request host"));
         }
     }
+    let mut move_changed = false;
+    if kind == "thread.workspace.move" {
+        if let Some(cause) = workspace_move_refusal(db, command, &thread, thread_id)? {
+            return refuse(cause);
+        }
+        move_changed = command["projectId"] != thread["projectId"] || command["worktreePath"] != thread["worktreePath"];
+        // shortcut: a move detaches live sessions after a background-work probe of the provider
+        // runtime, which Rust does not run yet; port with the providers (cut-over phase 3).
+        if !live_sessions(db, thread_id)?.is_empty() {
+            return Err(DispatchError::Declined("session detach"));
+        }
+    }
     if kind == "thread.runtime-mode.set" || kind == "thread.tool-overrides.set" {
         let tools_changed = kind == "thread.tool-overrides.set" && !tool_overrides_equal(&command["toolOverrides"], &thread["toolOverrides"]);
         let detaches = |s: &Value| tools_changed || (kind == "thread.runtime-mode.set" && s["capabilities"]["sessions"]["supportsRuntimeModeSwitchInSession"] != true);
@@ -732,7 +744,7 @@ fn mutate<'a>(
         };
         settle_cancellations(db, thread_id, clock, &requests, &automatic, events, next_id)?;
     }
-    let mut ctx = Context::default();
+    let mut ctx = Context { workspace_changed: move_changed, ..Context::default() };
     if kind == "thread.unsettle"
         && let Some(anchor) = command.get("restoreUnsettledAt")
     {
@@ -1116,6 +1128,43 @@ fn archive_cancellations<'a>(db: &Connection, thread_id: &str, now: &str, events
         events.push(json!({ "id": next_id()?, "type": "node.updated", "threadId": thread_id, "runId": node["runId"], "nodeId": node["id"], "providerInstanceId": instance(&node["runId"]), "occurredAt": now, "payload": payload }));
     }
     Ok(())
+}
+
+/// The checks `dispatchThreadMutation` makes before a workspace move, in its order.
+fn workspace_move_refusal(db: &Connection, command: &Value, thread: &Value, thread_id: &str) -> Result<Option<String>, DispatchError> {
+    let set = |key: &str| thread.get(key).is_some_and(|v| !v.is_null());
+    // refuseMovedThread fails with its own error (the machine the thread moved to), not a refusal.
+    if matches!(thread["handoff"]["state"].as_str(), Some("departing" | "departed")) {
+        return Err(DispatchError::Declined("moved thread"));
+    }
+    if command["expectedProjectId"] != thread["projectId"] || command["expectedWorktreePath"] != thread["worktreePath"] {
+        return Ok(Some("The thread's workspace changed. Try again.".into()));
+    }
+    if set("archivedAt") || thread["lineage"]["relationshipToParent"] == "subagent" {
+        return Ok(Some("Only active threads outside a subagent session can change workspace.".into()));
+    }
+    if thread["handoff"]["state"] == "pending" {
+        return Ok(Some("Cancel the current machine move before changing workspace.".into()));
+    }
+    // getWorkspaceMoveBlocker: threadHasUnfinishedWork, then a checkpoint capture still queued or running.
+    if exists(db, "SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status NOT IN ('completed', 'failed', 'cancelled', 'interrupted', 'rolled_back')", thread_id)?
+        || exists(db, "SELECT 1 FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ?1 AND status = 'pending'", thread_id)?
+    {
+        return Ok(Some("Finish or stop the thread's current work before moving it.".into()));
+    }
+    if exists(db, "SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id = ?1 AND status IN ('pending', 'running') AND effect_type = 'checkpoint.capture'", thread_id)? {
+        return Ok(Some("This thread is still saving a checkpoint. Try again after it finishes.".into()));
+    }
+    let project_id = command["projectId"].as_str().unwrap_or_default();
+    let project = crate::project_commit::get_project(db, project_id, false).map_err(sql_failure)?;
+    let Some(project) = project.filter(|p| p["archivedAt"].is_null()) else {
+        return Ok(Some("The destination project is unavailable.".into()));
+    };
+    let cwd = command["worktreePath"].as_str().or(project["workspaceRoot"].as_str()).unwrap_or_default();
+    if !std::fs::metadata(cwd).is_ok_and(|m| m.is_dir()) {
+        return Ok(Some(format!("The destination directory is unavailable: {cwd}")));
+    }
+    Ok(None)
 }
 
 /// `getThreadProviderContext(...).providerSessions` that are neither stopped nor failed.

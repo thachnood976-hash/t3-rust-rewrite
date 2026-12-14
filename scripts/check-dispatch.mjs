@@ -4,12 +4,13 @@
 // receipts and events; answers, events, receipts, projections and the marker must match.
 // Usage, from the repo root, with Node 26: rust/.node26/node.exe rust/scripts/check-dispatch.mjs
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run, modelSelection } from "../../apps/server/src/orchestration-v2/dispatchOracle.ts";
 import { run as commit } from "../../apps/server/src/orchestration-v2/commitCommandOracle.ts";
+import { run as projectCommit } from "../../apps/server/src/orchestration-v2/projectCommitOracle.ts";
 import { CodexProviderCapabilitiesV2 } from "../../apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "t3-dispatch-"));
@@ -23,6 +24,10 @@ const threads = ["t-plain", "t-pinned", "t-settled", "t-archived", "t-deleted", 
 const setup = [
   ...threads.map(create),
   ...["t-dismiss", "t-dismiss-child", "t-dismiss-native"].map(create),
+  // Workspace moves: threads with a branch to clear, one already in a worktree, and ones made unmovable below.
+  ...["t-mv", "t-mv-same", "t-mv-sub", "t-mv-pending", "t-mv-failed", "t-mv-departing", "t-mv-departed", "t-mv-cp", "t-mv-live"].map(create),
+  { ...create("t-mv-wt"), worktreePath: dir },
+  ...["t-mv", "t-mv-same", "t-mv-wt"].map((t) => cmd("thread.metadata.update", t, { branch: "feat/mv" })),
   cmd("thread.pin", "t-pinned", { orderKey: "a0" }),
   cmd("thread.settle", "t-settled"), cmd("thread.settle", "t-settled-2"),
   cmd("thread.archive", "t-archived"),
@@ -57,7 +62,7 @@ const session = (threadId, id, status, updatedAt, type = "provider-session.attac
   id: `ev-${id}-${threadId}`, type, threadId, driver: "codex", providerInstanceId: modelSelection.instanceId, occurredAt: T,
   payload: { id, driver: "codex", providerInstanceId: modelSelection.instanceId, status, cwd: "/work", model: null, capabilities: CodexProviderCapabilitiesV2, createdAt: T, updatedAt, lastError: null },
 });
-const sessions = [["t-plain", "ps-1", "ready", "2026-02-01T00:02:00.000Z"], ["t-plain", "ps-2", "stopped", "2026-02-01T00:01:00.000Z"], ["t-plain", "ps-0", "running", "2026-02-01T00:02:30.000Z"], ["t-tagged", "ps-3", "error", T], ["t-tagged", "ps-4", "waiting", T], ["t-settled", "ps-5", "starting", T], ["t-pinned", "ps-5", "starting", T], ["t-busy", "ps-6", "ready", T], ["sc-1", "ps-7", "ready", T], ["t-parent", "ps-8", "ready", T]];
+const sessions = [["t-plain", "ps-1", "ready", "2026-02-01T00:02:00.000Z"], ["t-plain", "ps-2", "stopped", "2026-02-01T00:01:00.000Z"], ["t-plain", "ps-0", "running", "2026-02-01T00:02:30.000Z"], ["t-tagged", "ps-3", "error", T], ["t-tagged", "ps-4", "waiting", T], ["t-settled", "ps-5", "starting", T], ["t-pinned", "ps-5", "starting", T], ["t-busy", "ps-6", "ready", T], ["sc-1", "ps-7", "ready", T], ["t-parent", "ps-8", "ready", T], ["t-mv-live", "ps-mv", "ready", T]];
 // A session that cannot switch runtime mode in place: runtime mode and tool changes detach it (left to the original).
 const acp = session("t-acp", "ps-acp", "ready", T);
 acp.payload.capabilities = { ...CodexProviderCapabilitiesV2, sessions: { ...CodexProviderCapabilitiesV2.sessions, supportsRuntimeModeSwitchInSession: false } };
@@ -267,8 +272,43 @@ const dismissSeeds = [
 for (const [threadId, events] of dismissSeeds) {
   seed.push({ commandId: `seed-dismiss-${threadId}`, threadId, commandType: "run.start", acceptedAt: T, now: T, effects: [], events });
 }
+// Workspace moves: a subagent thread, handoffs in each state, and a finished run whose checkpoint capture still waits.
+{
+  const db = new DatabaseSync(dbA, { readOnly: true });
+  const stored = (threadId) => JSON.parse(db.prepare("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?").get(threadId).payload_json);
+  const handoff = { handoffId: "h1", environmentId: "env-2", label: "Other machine" };
+  for (const [threadId, patch] of [
+    ["t-mv-sub", { lineage: { relationshipToParent: "subagent", parentThreadId: "t-mv", rootThreadId: "t-mv" } }],
+    ["t-mv-pending", { handoff: { state: "pending", ...handoff } }],
+    ["t-mv-failed", { handoff: { state: "failed", ...handoff, lastError: "offline" } }],
+    ["t-mv-departing", { handoff: { state: "departing", ...handoff } }],
+    ["t-mv-departed", { handoff: { state: "departed", ...handoff, threadId: "t-mv-there" } }],
+  ]) {
+    seed.push({ commandId: `seed-mv-${threadId}`, threadId, commandType: "run.start", acceptedAt: T, now: T, effects: [], events: [
+      { id: `ev-mv-${threadId}`, type: "thread.metadata-updated", threadId, occurredAt: T, payload: { ...stored(threadId), ...patch } },
+    ] });
+  }
+  db.close();
+  seed.push({ commandId: "seed-mv-cp", threadId: "t-mv-cp", commandType: "run.start", acceptedAt: T, now: T,
+    effects: [{ id: "effect:checkpoint.capture:run-mvcp", commandId: "seed-mv-cp", threadId: "t-mv-cp", request: { type: "checkpoint.capture", runId: "run-mvcp", scopeId: "scope-mv" } }],
+    events: [runEvent("t-mv-cp", "run-mvcp", 1, T)] });
+}
 const committed = await commit(dbA, seed);
 if (committed.some((r) => r.error)) throw new Error(`run seeding failed: ${JSON.stringify(committed.filter((r) => r.error))}`);
+// Destination projects for moves: usable, archived, deleted, and one whose folder is gone.
+const [archDir, goneDir] = [join(dir, "arch"), join(dir, "gone")];
+mkdirSync(archDir);
+mkdirSync(goneDir);
+let projectStep = 0;
+const project = (command) => ({ command: { commandId: `seed-project-${++projectStep}`, ...command }, eventId: `ev-project-${projectStep}`, now: 1_700_000_000_000 + projectStep * 1000 });
+await projectCommit(dbA, [
+  project({ type: "project.create", projectId: "p-dest", title: "Dest", workspaceRoot: dir }),
+  project({ type: "project.create", projectId: "p-arch", title: "Arch", workspaceRoot: archDir }),
+  project({ type: "project.meta.update", projectId: "p-arch", archived: true }),
+  project({ type: "project.create", projectId: "p-gone", title: "Gone", workspaceRoot: goneDir }),
+  project({ type: "project.delete", projectId: "p-gone" }),
+  project({ type: "project.create", projectId: "p-nodir", title: "No folder", workspaceRoot: join(dir, "missing") }),
+]);
 copyFileSync(dbA, dbB);
 
 const live = ["t-plain", "t-pinned", "t-settled", "t-archived", "t-deleted", "t-tagged"];
@@ -288,7 +328,27 @@ const dismissChecks = [
   dismiss("t-settled-2", "rq-dismiss-settled"), dismiss("t-archived", "rq-dismiss-archived"), dismiss("t-deleted", "rq-dismiss-deleted"),
   dismiss("t-dismiss-child", "rq-t-dismiss-child"), dismiss("t-dismiss-native", "rq-t-dismiss-native"),
 ];
-const checks = [...dismissChecks, cmd("thread.active.reorder", "t-settled-2", { orderKey: "s1" }), cmd("thread.pin.reorder", "t-settled-2", { orderKey: "s2" })];
+const move = (t, projectId, worktreePath, extra = {}) => cmd("thread.workspace.move", t, { projectId, worktreePath, expectedProjectId: "project-1", expectedWorktreePath: null, ...extra });
+const there = { expectedProjectId: "p-dest" };
+const moveChecks = [
+  move("t-mv", "p-dest", null), // project changes: branch and branch pull request clear
+  move("t-mv", "p-dest", null), // the thread has moved on: refused
+  move("t-mv", "p-dest", null, there), // nothing changes: the event keeps the branch and time
+  move("t-mv", "p-dest", dir, there), // a worktree: changes
+  move("t-mv", "p-dest", dir, { ...there, expectedWorktreePath: dir }),
+  move("t-mv", "p-dest", join(dir, "nope"), { ...there, expectedWorktreePath: dir }), // no such folder
+  move("t-mv", "p-dest", dbA, { ...there, expectedWorktreePath: dir }), // a file, not a folder
+  move("t-mv-same", "project-1", null), // never a project
+  ...["p-gone", "p-arch", "p-nodir", "p-missing"].map((p) => move("t-mv-same", p, null)),
+  move("t-mv-same", "p-dest", null, { expectedWorktreePath: "/x" }),
+  move("t-mv-same", "p-dest", archDir), // any existing folder serves as the worktree
+  move("t-mv-wt", "p-dest", dir, { expectedWorktreePath: dir }), // only the project changes
+  move("t-mv-wt", "p-dest", dir, { expectedProjectId: "p-dest", expectedWorktreePath: dir }),
+  move("t-deleted", "p-dest", null), move("t-archived", "p-dest", null), move("t-archived", "p-dest", null, { expectedProjectId: "zzz" }),
+  move("t-mv-sub", "p-dest", null), move("t-mv-pending", "p-dest", null), move("t-mv-failed", "p-dest", null),
+  move("t-pinned", "p-dest", null), move("t-queued", "p-dest", null), move("t-req", "p-dest", null), move("t-mv-cp", "p-dest", null), // a running run, a queued one, a pending request, a waiting checkpoint
+];
+const checks = [...moveChecks, ...dismissChecks, cmd("thread.active.reorder", "t-settled-2", { orderKey: "s1" }), cmd("thread.pin.reorder", "t-settled-2", { orderKey: "s2" })];
 for (const t of live) {
   checks.push(
     cmd("thread.pin", t), cmd("thread.pin", t, { orderKey: "k1" }), cmd("thread.pin", t, { orderKey: "k2" }),
@@ -459,7 +519,9 @@ const declined = rust.map((r, i) => (r.declined ? i : -1)).filter((i) => i >= 0)
 const drift = checks.map((c, i) => [c, original[i], rust[i]]).filter(([, o, r]) => J(sortKeys(o)) !== J(sortKeys(r)));
 if (drift.length) { bad++; const [c, o, r] = drift[0]; console.log(`answers DIFFER in ${drift.length} of ${checks.length}; first ${J(c)}\n  original ${J(o)}\n  rust     ${J(r)}`); }
 else console.log(`answers: ${checks.length} match (${original.filter((o) => o.ok).length} ok, ${original.filter((o) => o.ok?.replayed).length} replayed, ${original.filter((o) => o.err).length} refused)`);
-const dismissResults = original.slice(0, dismissChecks.length);
+const moveResults = original.slice(0, moveChecks.length);
+if (!drift.length) console.log(`workspace moves: ${moveResults.length} match (${moveResults.filter((o) => o.ok).length} accepted, ${moveResults.filter((o) => o.err).length} refused)`);
+const dismissResults = original.slice(moveChecks.length, moveChecks.length + dismissChecks.length);
 if (!drift.length) console.log(`user input dismissals: ${dismissResults.length} match (${dismissResults.filter((o) => o.ok && !o.ok.replayed).length} accepted, ${dismissResults.filter((o) => o.ok?.replayed).length} replayed, ${dismissResults.filter((o) => o.err).length} refused)`);
 const [a, b] = [dump(dbA), dump(dbB)];
 for (const t of new Set([...Object.keys(a), ...Object.keys(b)])) {
@@ -482,6 +544,8 @@ const probes = [cmd("thread.pull-request.link", "t-settled-2", { host: "gitlab.c
   cmd("thread.pull-request.unlink", "t-legacy", { host: "github.com", repository: "o/legacy", number: 3 }), meta("t-settled-2", { continuation: { messageId: "m-c", text: "go" } }), meta("t-settled-2", { limitRecovery: null }), meta("t-settled-2", { linkedPullRequest: null }), meta("t-acp", { worktreePath: "/moved" }), mode("t-acp", "auto"), tools("t-acp", { skills: { review: false } }), cmd("thread.settle", "t-missing"), cmd("thread.delete", "t-att"), { ...create("t-new3"), initialMessage: { messageId: "m-1", text: "hi", attachments: [] } }];
 probes.push(watch("t-pw", 10, "g/r", { host: "gitlab.com", watching: false, link: { url: "https://gitlab.com/g/r/-/merge_requests/10", source: "manual" } }), watch("t-pw", 11, "owner/k", { watching: false, link: { url: "https://git.example.com/owner/k/pull/11", source: "manual" } }),
   watch("t-legacy", 3, "o/legacy"), dismiss("t-dismiss", "rq-unresumable"));
+// A move that ends a live session (a probe of its background work) or leaves a departed thread stays with the original.
+probes.push(move("t-mv-live", "p-dest", null), move("t-mv-departing", "p-dest", null), move("t-mv-departed", "p-dest", null));
 const probed = rustRun(dbC, "probe", probes.map((command) => ({ command, eventIds: ["unused"], eventTimes: [], receiptTime: Date.parse(T) })));
 const notDeclined = probed.filter((r) => !r.declined);
 const probeUnchanged = J(dump(dbC)) === probeBefore;

@@ -60,6 +60,8 @@ pub struct Context {
     pub restored_unsettled_at: Option<Option<String>>,
     /// `thread.mark-unread`: the visit time, the latest completed run minus one millisecond.
     pub mark_unread_visited_at: Option<String>,
+    /// `thread.workspace.move`: the move changes the project or the worktree (`workspaceChanged`).
+    pub workspace_changed: bool,
 }
 
 /// `DateTime.subtract(latestRunCompletedAt, { milliseconds: 1 })`, as an ISO string.
@@ -391,6 +393,16 @@ pub fn plan_thread_update(command: &Value, thread: &Value, now_millis: i64, ctx:
             t.insert("updatedAt".into(), now);
             "thread.interaction-mode-updated"
         }
+        "thread.workspace.move" => {
+            set(&mut t, "projectId", command_str("projectId"));
+            set(&mut t, "worktreePath", command_str("worktreePath"));
+            if ctx.workspace_changed {
+                t.insert("branch".into(), Value::Null);
+                t.insert("branchPullRequest".into(), Value::Null);
+                t.insert("updatedAt".into(), now);
+            }
+            "thread.metadata-updated"
+        }
         // Without `limitRecovery` and `linkedPullRequest`, which dispatch leaves to the original.
         "thread.metadata.update" if command.get("limitRecovery").is_none() && command.get("linkedPullRequest").is_none() => {
             if let Some(title) = command_str("title") {
@@ -624,6 +636,7 @@ mod tests {
             let ctx = Context {
                 restored_unsettled_at: case.get("restored").map(|r| r.as_str().map(String::from)),
                 mark_unread_visited_at: case["visitedAt"].as_str().map(String::from),
+                workspace_changed: case["workspaceChanged"] == true,
             };
             let got = plan_thread_update(&case["command"], &case["thread"], case["now"].as_i64().unwrap(), &ctx).map(|(t, v)| json!({ "eventType": t, "thread": v }));
             let want = Some(case["result"].clone());

@@ -27,7 +27,7 @@ export function run(cases: ReadonlyArray<any>) {
     if (typeof thread.snoozedUntil === "string") thread.snoozedUntil = DateTime.makeUnsafe(thread.snoozedUntil);
     const restored = "restored" in c ? (c.restored === null ? null : DateTime.makeUnsafe(c.restored)) : undefined;
     const visited = c.visitedAt ? DateTime.makeUnsafe(c.visitedAt) : null;
-    const out = fn(thread, c.command, DateTime.makeUnsafe(c.now), null, restored, visited, false, DateTime);
+    const out = fn(thread, c.command, DateTime.makeUnsafe(c.now), null, restored, visited, c.workspaceChanged === true, DateTime);
     return { eventType: out.eventType, thread: JSON.parse(JSON.stringify(out.updatedThread)) };
   });
 }
