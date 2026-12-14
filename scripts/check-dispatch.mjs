@@ -22,6 +22,7 @@ const create = (threadId) => cmd("thread.create", threadId, { projectId: "projec
 const threads = ["t-plain", "t-pinned", "t-settled", "t-archived", "t-deleted", "t-tagged", "t-settled-2", "t-busy", "t-queued", "t-cohort", "t-prep", "t-link", "t-queue2", "t-ask", "t-block", "t-typed", "t-wake", "t-tool", "t-cohort2", "t-bg", "t-bg-sub", "t-bg-aw", "t-bg-free", "t-bg-rb", "t-bg-tool", "t-att", "t-cohort3", "t-acp", "t-req", "t-msg", "t-pr", "t-legacy", "t-pw", "t-stop", "t-stop-cancelled", "t-stop-old"];
 const setup = [
   ...threads.map(create),
+  ...["t-dismiss", "t-dismiss-child", "t-dismiss-native"].map(create),
   cmd("thread.pin", "t-pinned", { orderKey: "a0" }),
   cmd("thread.settle", "t-settled"), cmd("thread.settle", "t-settled-2"),
   cmd("thread.archive", "t-archived"),
@@ -222,12 +223,72 @@ bg("t-bg-rb", [rolledBack, subagentItem("t-bg-rb", "item-br", "run-br1", 1, "pro
   seed.push({ commandId: "seed-pw", threadId: "t-pw", commandType: "thread.pull-request.link", acceptedAt: T, now: T, effects: [],
     events: [{ id: "ev-seed-pw", type: "thread.pull-request-synced", threadId: "t-pw", providerInstanceId: modelSelection.instanceId, occurredAt: T, payload: { ...stored, pullRequests } }] });
 }
+// Dismiss updates the request, its optional node and the first matching card. The card's run
+// can differ from the node's. Pending questions can exist in each of these thread states.
+const questionCard = (threadId, id, nodeId, requestId, runId, ordinal) => item(threadId, id, runId, ordinal,
+  { nodeId, type: "user_input_request", status: "waiting", requestId, questions: [], responseMode: "message" });
+const dismissSeeds = [
+  ["t-dismiss", [
+    runEvent("t-dismiss", "run-dismiss-node", 1, T), runEvent("t-dismiss", "run-dismiss-card", 2, T),
+    plainNode("t-dismiss", "node-dismiss", "run-dismiss-node", "user_input_request", "waiting"),
+    ask("t-dismiss", "rq-dismiss", "node-dismiss", { type: "message" }, T),
+    questionCard("t-dismiss", "card-wrong-request", "node-dismiss", "rq-other", "run-dismiss-card", 1),
+    questionCard("t-dismiss", "card-wrong-node", "node-other", "rq-dismiss", "run-dismiss-card", 2),
+    questionCard("t-dismiss", "card-dismiss", "node-dismiss", "rq-dismiss", "run-dismiss-card", 3),
+    questionCard("t-dismiss", "card-duplicate", "node-dismiss", "rq-dismiss", "run-dismiss-card", 4),
+    ask("t-dismiss", "rq-limited", "node-limited", { type: "message" }, T),
+    ask("t-dismiss", "rq-unresumable", "node-unresumable", { type: "not_resumable", reason: "Turn ended." }, T),
+    ...["expired", "cancelled"].map((status) => {
+      const event = ask("t-dismiss", `rq-${status}`, `node-${status}`, { type: "not_resumable", reason: "Turn ended." }, T);
+      Object.assign(event.payload, { status, resolvedAt: T });
+      return event;
+    }),
+  ]],
+  ["t-settled-2", [plainNode("t-settled-2", "node-dismiss-settled", null, "user_input_request", "waiting"),
+    ask("t-settled-2", "rq-dismiss-settled", "node-dismiss-settled", { type: "message" }, T)]],
+  ["t-archived", [ask("t-archived", "rq-dismiss-archived", "node-dismiss-archived", { type: "message" }, T),
+    item("t-archived", "card-dismiss-archived", null, 1, { nodeId: "node-dismiss-archived", type: "approval_request", status: "waiting", requestId: "rq-dismiss-archived", requestKind: "permission" })]],
+  ["t-deleted", [ask("t-deleted", "rq-dismiss-deleted", "node-dismiss-deleted", { type: "message" }, T)]],
+];
+{
+  const db = new DatabaseSync(dbA, { readOnly: true });
+  const thread = db.prepare("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?");
+  for (const [threadId, creationSource] of [["t-dismiss-child", "server"], ["t-dismiss-native", "provider"]]) {
+    const stored = JSON.parse(thread.get(threadId).payload_json);
+    dismissSeeds.push([threadId, [
+      { id: `ev-${threadId}`, type: "thread.metadata-updated", threadId, occurredAt: T, payload: {
+        ...stored, creationSource, lineage: { relationshipToParent: "subagent", parentThreadId: "t-dismiss", rootThreadId: "t-dismiss" },
+      } },
+      ask(threadId, `rq-${threadId}`, `node-${threadId}`, { type: "message" }, T),
+    ]]);
+  }
+  db.close();
+}
+for (const [threadId, events] of dismissSeeds) {
+  seed.push({ commandId: `seed-dismiss-${threadId}`, threadId, commandType: "run.start", acceptedAt: T, now: T, effects: [], events });
+}
 const committed = await commit(dbA, seed);
-if (committed.some((r) => r.error)) console.log("run seeding failed:", JSON.stringify(committed.filter((r) => r.error)));
+if (committed.some((r) => r.error)) throw new Error(`run seeding failed: ${JSON.stringify(committed.filter((r) => r.error))}`);
 copyFileSync(dbA, dbB);
 
 const live = ["t-plain", "t-pinned", "t-settled", "t-archived", "t-deleted", "t-tagged"];
-const checks = [cmd("thread.active.reorder", "t-settled-2", { orderKey: "s1" }), cmd("thread.pin.reorder", "t-settled-2", { orderKey: "s2" })];
+const dismiss = (threadId, requestId) => cmd("thread.user-input.dismiss", threadId, { requestId });
+const dismissed = dismiss("t-dismiss", "rq-dismiss");
+const missingQuestion = dismiss("t-dismiss", "rq-missing");
+const missingThread = dismiss("t-dismiss-missing", "rq-dismiss");
+const limitedDismiss = dismiss("t-dismiss", "rq-limited");
+const tightLimit = { runtimeMode: "auto", interactionMode: "default" };
+const dismissChecks = [
+  dismiss("t-dismiss-child", "rq-dismiss"), // the id exists on another thread and is still pending
+  dismissed, { ...dismissed }, { ...dismissed, threadId: "t-dismiss-child" }, dismiss("t-dismiss", "rq-dismiss"),
+  missingQuestion, { ...missingQuestion }, missingThread, { ...missingThread },
+  dismiss("t-dismiss", "rq-expired"), dismiss("t-dismiss", "rq-cancelled"), dismiss("t-dismiss", "rq-unresumable"),
+  dismiss("t-tool", "rq-t1"), dismiss("t-block", "rq-b1"),
+  { ...limitedDismiss, limit: tightLimit }, limitedDismiss, { ...limitedDismiss, limit: tightLimit },
+  dismiss("t-settled-2", "rq-dismiss-settled"), dismiss("t-archived", "rq-dismiss-archived"), dismiss("t-deleted", "rq-dismiss-deleted"),
+  dismiss("t-dismiss-child", "rq-t-dismiss-child"), dismiss("t-dismiss-native", "rq-t-dismiss-native"),
+];
+const checks = [...dismissChecks, cmd("thread.active.reorder", "t-settled-2", { orderKey: "s1" }), cmd("thread.pin.reorder", "t-settled-2", { orderKey: "s2" })];
 for (const t of live) {
   checks.push(
     cmd("thread.pin", t), cmd("thread.pin", t, { orderKey: "k1" }), cmd("thread.pin", t, { orderKey: "k2" }),
@@ -398,6 +459,8 @@ const declined = rust.map((r, i) => (r.declined ? i : -1)).filter((i) => i >= 0)
 const drift = checks.map((c, i) => [c, original[i], rust[i]]).filter(([, o, r]) => J(sortKeys(o)) !== J(sortKeys(r)));
 if (drift.length) { bad++; const [c, o, r] = drift[0]; console.log(`answers DIFFER in ${drift.length} of ${checks.length}; first ${J(c)}\n  original ${J(o)}\n  rust     ${J(r)}`); }
 else console.log(`answers: ${checks.length} match (${original.filter((o) => o.ok).length} ok, ${original.filter((o) => o.ok?.replayed).length} replayed, ${original.filter((o) => o.err).length} refused)`);
+const dismissResults = original.slice(0, dismissChecks.length);
+if (!drift.length) console.log(`user input dismissals: ${dismissResults.length} match (${dismissResults.filter((o) => o.ok && !o.ok.replayed).length} accepted, ${dismissResults.filter((o) => o.ok?.replayed).length} replayed, ${dismissResults.filter((o) => o.err).length} refused)`);
 const [a, b] = [dump(dbA), dump(dbB)];
 for (const t of new Set([...Object.keys(a), ...Object.keys(b)])) {
   if (J(a[t]) === J(b[t])) continue;
@@ -410,13 +473,19 @@ if (declined.length) { bad++; console.log(`Rust declined ${declined.length} chec
 // Cases left to the original: Rust must decline them and write nothing.
 const dbC = join(dir, "probe.sqlite");
 copyFileSync(dbB, dbC);
+// A request from an unknown schema must go to the original without recording a refusal.
+const probeDb = new DatabaseSync(dbC);
+probeDb.prepare("UPDATE orchestration_v2_projection_runtime_requests SET payload_json = json_set(payload_json, '$.kind', 'unknown-kind') WHERE runtime_request_id = ?").run("rq-unresumable");
+probeDb.close();
+const probeBefore = J(dump(dbC));
 const probes = [cmd("thread.pull-request.link", "t-settled-2", { host: "gitlab.com", repository: "g/r", number: 1, url: "https://gitlab.com/g/r/-/merge_requests/1", source: "manual" }),
   cmd("thread.pull-request.unlink", "t-legacy", { host: "github.com", repository: "o/legacy", number: 3 }), meta("t-settled-2", { continuation: { messageId: "m-c", text: "go" } }), meta("t-settled-2", { limitRecovery: null }), meta("t-settled-2", { linkedPullRequest: null }), meta("t-acp", { worktreePath: "/moved" }), mode("t-acp", "auto"), tools("t-acp", { skills: { review: false } }), cmd("thread.settle", "t-missing"), cmd("thread.delete", "t-att"), { ...create("t-new3"), initialMessage: { messageId: "m-1", text: "hi", attachments: [] } }];
 probes.push(watch("t-pw", 10, "g/r", { host: "gitlab.com", watching: false, link: { url: "https://gitlab.com/g/r/-/merge_requests/10", source: "manual" } }), watch("t-pw", 11, "owner/k", { watching: false, link: { url: "https://git.example.com/owner/k/pull/11", source: "manual" } }),
-  watch("t-legacy", 3, "o/legacy"));
+  watch("t-legacy", 3, "o/legacy"), dismiss("t-dismiss", "rq-unresumable"));
 const probed = rustRun(dbC, "probe", probes.map((command) => ({ command, eventIds: ["unused"], eventTimes: [], receiptTime: Date.parse(T) })));
 const notDeclined = probed.filter((r) => !r.declined);
-if (notDeclined.length || J(dump(dbC)) !== J(b)) { bad++; console.log(`probes: ${notDeclined.length} of ${probes.length} not declined, database ${J(dump(dbC)) === J(b) ? "unchanged" : "CHANGED"}: ${J(probed)}`); }
+const probeUnchanged = J(dump(dbC)) === probeBefore;
+if (notDeclined.length || !probeUnchanged) { bad++; console.log(`probes: ${notDeclined.length} of ${probes.length} not declined, database ${probeUnchanged ? "unchanged" : "CHANGED"}: ${J(probed)}`); }
 else console.log(`probes: ${probes.length} declined (${probed.map((r) => r.declined).join("; ")}), database unchanged`);
 console.log(`${checks.length} commands, ${declined.length} declined by Rust, tables with rows ${Object.keys(a).length}, events ${a.orchestration_events?.length}`);
 process.exit(bad ? 1 : 0);

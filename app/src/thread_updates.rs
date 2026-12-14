@@ -2,6 +2,7 @@
 //! row (archive, settle, pin, tags, modes and the like), the event type and the updated thread
 //! payload the original builds in its `updatedThread` and `eventType` switches (ADR-046).
 //! `scripts/check-thread-updates.mjs` runs those very source lines against this port.
+//! Dismissing a question uses the `dispatchRuntimeRequestRespond` cancellation reducer below.
 //! Left to the original: snooze (ADR-034), pull request watches, metadata update with
 //! `limitRecovery` or `linkedPullRequest`,
 //! workspace move, and every command that needs projection reads first.
@@ -10,6 +11,47 @@
 use codec_rs::js::js_trim;
 use codec_rs::schema::date_time_utc::date_parse;
 use serde_json::{Map, Value, json};
+
+/// `dispatchRuntimeRequestRespond` with decision `cancel` for a question answered by message.
+/// No provider session or reply message is needed.
+pub fn plan_message_question_cancel(
+    thread_id: &str,
+    request: &Value,
+    node: Option<Value>,
+    item: Option<Value>,
+    now: &str,
+) -> Vec<Value> {
+    let event = |kind: &str, run_id: &Value, node_id: &Value, payload: Value| {
+        let mut event = json!({ "type": kind, "threadId": thread_id, "occurredAt": now, "payload": payload });
+        if !run_id.is_null() {
+            event["runId"] = run_id.clone();
+        }
+        if !node_id.is_null() {
+            event["nodeId"] = node_id.clone();
+        }
+        event
+    };
+    let run_id = node.as_ref().map_or(Value::Null, |node| node["runId"].clone());
+    let mut resolved = request.clone();
+    resolved["status"] = json!("resolved");
+    resolved["resolvedAt"] = json!(now);
+    resolved["decision"] = json!("cancel");
+    let mut events = vec![event("runtime-request.updated", &run_id, &request["nodeId"], resolved)];
+    if let Some(mut node) = node {
+        node["status"] = json!("cancelled");
+        node["completedAt"] = json!(now);
+        let node_id = node["id"].clone();
+        events.push(event("node.updated", &run_id, &node_id, node));
+    }
+    if let Some(mut item) = item {
+        item["status"] = json!("cancelled");
+        item["completedAt"] = json!(now);
+        item["updatedAt"] = json!(now);
+        let (item_run_id, node_id) = (item["runId"].clone(), item["nodeId"].clone());
+        events.push(event("turn-item.updated", &item_run_id, &node_id, item));
+    }
+    events
+}
 
 /// What the original reads before its reducer for the two commands that need more than the thread.
 #[derive(Default)]
