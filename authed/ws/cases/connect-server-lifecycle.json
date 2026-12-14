@@ -118,8 +118,8 @@
                     "issueTrackerAccounts": true
                   }
                 },
-                "cwd": "D:\\t3_rust\\t3code",
-                "projectName": "t3code"
+                "cwd": "<checkout>",
+                "projectName": "t3-rust-dev"
               }
             },
             {

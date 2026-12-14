@@ -71,7 +71,8 @@ const normalize = (value, anySequence = false) => {
   text = text
     .replaceAll(jsonInner(WORKSPACE), "<workspace>")
     .replaceAll(jsonInner(REPLAY), "<replay>")
-    .replaceAll(jsonInner(process.execPath), "<node>");
+    .replaceAll(jsonInner(process.execPath), "<node>")
+    .replaceAll(jsonInner(resolve(import.meta.dirname, "../..")), "<checkout>");
   for (const [pattern, replacement] of NORMALIZE) text = text.replace(pattern, replacement);
   text = text.replace(/"fiberId":\d+/g, '"fiberId":"<fiber>"');
   // Epoch milliseconds of this decade.
@@ -403,22 +404,38 @@ async function runThreadResumeScenario(input) {
     const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?orchestrationProtocol=2&wsTicket=${ticket}`);
     await new Promise((ok, fail) => ((ws.onopen = ok), (ws.onerror = fail)));
     let items = [];
+    let initialComplete;
+    let initialTimer;
+    const initialResponse = new Promise((resolve, reject) => {
+      initialComplete = () => { clearTimeout(initialTimer); resolve(); };
+      if (filled.requestCompletionMarker) {
+        initialTimer = setTimeout(() => reject(new Error(`thread resume ${name}: no completion marker or exit`)), input.timeout_ms ?? 15_000);
+      }
+    });
     ws.onmessage = (event) => {
       for (const line of String(event.data).split("\n").filter(Boolean)) {
         const frame = JSON.parse(line);
         if (String(frame.requestId) !== "1") continue;
         if (frame._tag !== "Chunk") {
           items.push(frame);
+          if (frame._tag === "Exit") initialComplete();
           continue;
         }
         // Which chunks of a streamed message get committed is provider timing, even run to run
         // on the original: streaming updates stay out of the case, settled ones stay in.
         items.push(...frame.values.filter((value) => value.event?.payload?.streaming !== true));
         ws.send(JSON.stringify({ _tag: "Ack", requestId: "1" }));
+        if (frame.values.some(value => value.kind === "synchronized")) initialComplete();
       }
     };
     ws.send(JSON.stringify({ _tag: "Request", id: "1", tag: "orchestration.subscribeThread", payload: filled, headers: [] }));
-    await settle();
+    if (filled.requestCompletionMarker) {
+      // Snapshot encoding can take longer than settle_ms, especially on the first fork read.
+      // The protocol marker (or terminal failure) says when the initial response is complete.
+      await initialResponse;
+    } else {
+      await settle();
+    }
     steps.push({ resume: name, items });
     for (const step of live ?? []) {
       items = [];
@@ -449,7 +466,8 @@ async function runAll() {
   return await withServer(async () => {
     await waitForProviderChecks();
     const results = {};
-    for (const input of inputs)
+    for (const input of inputs) {
+      if (process.env.WS_PROGRESS === "1") console.log(`RUN ${input.name}`);
       results[input.name] =
         input.scenario === "auth-access"
           ? await runAuthAccessScenario(input)
@@ -460,6 +478,7 @@ async function runAll() {
               : input.scenario === "thread-resume"
                 ? await runThreadResumeScenario(input)
                 : await runCase(input);
+    }
     return results;
   });
 }
@@ -492,8 +511,11 @@ if (mode === "record") {
   let passed = 0, total = 0, accepted = 0;
   for (const input of inputs) {
     const file = join(casesDir, `${input.name}.json`);
-    if (!existsSync(file)) continue;
     total++;
+    if (!existsSync(file)) {
+      console.log(`FAIL ${input.name}: recording missing`);
+      continue;
+    }
     const expected = JSON.parse(readFileSync(file, "utf8")).transcript;
     const actual = results[input.name];
     let stale = false;
