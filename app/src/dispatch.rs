@@ -53,11 +53,11 @@ pub struct Dispatched {
     pub replayed: bool,
 }
 
-pub const FLAG_COMMANDS: [&str; 24] = [
+pub const FLAG_COMMANDS: [&str; 25] = [
     "thread.archive", "thread.settle", "thread.unarchive", "thread.unsettle", "thread.auto-settle.set", "thread.pin", "thread.unpin", "thread.pin.reorder",
     "thread.active.reorder", "thread.tag.set", "thread.interaction-mode.set", "thread.mark-unread", "thread.runtime-mode.set", "thread.tool-overrides.set",
     "thread.metadata.update", "thread.visit", "thread.issue.link", "thread.issue.unlink", "thread.pull-request.link", "thread.pull-request.unlink",
-    "thread.title.regeneration.complete", "thread.pull-request.watch", "thread.user-input.dismiss", "thread.workspace.move",
+    "thread.title.regeneration.complete", "thread.pull-request.watch", "thread.user-input.dismiss", "thread.workspace.move", "thread.project.adopt-folder",
 ];
 
 /// A caller's `DispatchModeLimit` (MCP tools). The administrator's ceiling is not ported (ADR-031).
@@ -636,6 +636,9 @@ fn mutate<'a>(
     let Some(thread) = stored_thread(db, thread_id)? else {
         return Err(DispatchError::Declined("thread not in the projection"));
     };
+    if kind == "thread.project.adopt-folder" {
+        return adopt_folder(db, command, &thread, clock, events, next_id);
+    }
     let refuse = |cause: String| -> Result<(), DispatchError> { Err(DispatchError::Refused(cause.trim().to_owned())) };
     if let Some(cause) = refusal(db, command, &thread)? {
         return refuse(cause);
@@ -885,6 +888,44 @@ ORDER BY i.ordinal ASC, i.turn_item_id ASC", [thread_id])?
     let tasks = pending_tasks(false, latest.as_deref(), providers.iter().map(|(id, t)| (*id, t.as_slice())), &items, Vec::new());
     // Commands and monitors hold only when awaited: they are as often a dev server as a wait.
     Ok(tasks.as_array().is_some_and(|ts| ts.iter().any(|t| t["awaited"] == true || t["kind"] == "subagent" || t["kind"] == "background_task")))
+}
+
+/// `dispatchThreadProjectAdoptFolder`: its own checks, not `dispatchThreadMutation`'s, and no reducer,
+/// so the branch stays. The cwd is the worktree, else the current project's root.
+fn adopt_folder<'a>(
+    db: &Connection, command: &Value, thread: &Value, clock: &mut dyn FnMut(usize) -> i64,
+    events: &mut Vec<Value>, next_id: &mut impl FnMut() -> Result<&'a str, DispatchError>,
+) -> Result<(), DispatchError> {
+    let thread_id = command["threadId"].as_str().unwrap_or_default();
+    let project_id = command["projectId"].as_str().unwrap_or_default();
+    if thread.get("deletedAt").is_some_and(|v| !v.is_null()) {
+        return Err(DispatchError::Refused(format!("Thread {thread_id} is deleted.")));
+    }
+    if exists(db, "SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status NOT IN ('completed', 'failed', 'cancelled', 'interrupted', 'rolled_back')", thread_id)?
+        || exists(db, "SELECT 1 FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ?1 AND status = 'pending'", thread_id)?
+    {
+        return Err(DispatchError::Refused(format!("Thread {thread_id} still has work in progress. Finish or stop it first.")));
+    }
+    let Some(target) = crate::project_commit::get_project(db, project_id, false).map_err(sql_failure)? else {
+        return Err(DispatchError::Refused(format!("Thread {thread_id} cannot move to missing project {project_id}.")));
+    };
+    let current = crate::project_commit::get_project(db, thread["projectId"].as_str().unwrap_or_default(), true).map_err(sql_failure)?;
+    // The thread always lands in the project root, so the move must not change its cwd.
+    let cwd = thread["worktreePath"].as_str().or(current.as_ref().and_then(|p| p["workspaceRoot"].as_str()));
+    if cwd != target["workspaceRoot"].as_str() {
+        return Err(DispatchError::Refused(format!("Thread {thread_id} does not work in {}.", target["workspaceRoot"].as_str().unwrap_or_default())));
+    }
+    let now_millis = clock(events.len());
+    let now = iso(now_millis).ok_or(DispatchError::Declined("clock"))?;
+    let mut payload = thread.clone();
+    payload["projectId"] = json!(project_id);
+    payload["worktreePath"] = Value::Null;
+    payload["updatedAt"] = json!(now);
+    events.push(json!({
+        "id": next_id()?, "type": "thread.metadata-updated", "threadId": thread_id, "providerInstanceId": thread["providerInstanceId"],
+        "occurredAt": now, "payload": payload,
+    }));
+    Ok(())
 }
 
 /// `threadToolOverridesEqual`: equal whatever the key order; absent and empty read alike.

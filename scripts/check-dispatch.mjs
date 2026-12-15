@@ -28,6 +28,10 @@ const setup = [
   ...["t-mv", "t-mv-same", "t-mv-sub", "t-mv-pending", "t-mv-failed", "t-mv-departing", "t-mv-departed", "t-mv-cp", "t-mv-live"].map(create),
   { ...create("t-mv-wt"), worktreePath: dir },
   ...["t-mv", "t-mv-same", "t-mv-wt"].map((t) => cmd("thread.metadata.update", t, { branch: "feat/mv" })),
+  // Folder adoption: a worktree in the destination's folder, another folder, an archived project's folder, and none.
+  { ...create("t-ad"), worktreePath: join(dir, "adopt") }, { ...create("t-ad-mis"), worktreePath: join(dir, "elsewhere") },
+  { ...create("t-ad-wt"), worktreePath: join(dir, "arch") }, { ...create("t-ad-gone"), worktreePath: join(dir, "gone") }, create("t-ad-null"),
+  cmd("thread.metadata.update", "t-ad", { branch: "feat/ad" }),
   cmd("thread.pin", "t-pinned", { orderKey: "a0" }),
   cmd("thread.settle", "t-settled"), cmd("thread.settle", "t-settled-2"),
   cmd("thread.archive", "t-archived"),
@@ -308,6 +312,7 @@ await projectCommit(dbA, [
   project({ type: "project.create", projectId: "p-gone", title: "Gone", workspaceRoot: goneDir }),
   project({ type: "project.delete", projectId: "p-gone" }),
   project({ type: "project.create", projectId: "p-nodir", title: "No folder", workspaceRoot: join(dir, "missing") }),
+  project({ type: "project.create", projectId: "p-adopt", title: "Adopt", workspaceRoot: join(dir, "adopt") }),
 ]);
 copyFileSync(dbA, dbB);
 
@@ -348,7 +353,17 @@ const moveChecks = [
   move("t-mv-sub", "p-dest", null), move("t-mv-pending", "p-dest", null), move("t-mv-failed", "p-dest", null),
   move("t-pinned", "p-dest", null), move("t-queued", "p-dest", null), move("t-req", "p-dest", null), move("t-mv-cp", "p-dest", null), // a running run, a queued one, a pending request, a waiting checkpoint
 ];
-const checks = [...moveChecks, ...dismissChecks, cmd("thread.active.reorder", "t-settled-2", { orderKey: "s1" }), cmd("thread.pin.reorder", "t-settled-2", { orderKey: "s2" })];
+const adopt = (threadId, projectId) => cmd("thread.project.adopt-folder", threadId, { projectId });
+const adoptChecks = [
+  { ...create("t-ad-root"), projectId: "p-adopt" }, // no worktree: the project's own root is the cwd
+  adopt("t-ad", "p-adopt"), // the worktree is the project's folder: accepted, the worktree clears, the branch stays
+  adopt("t-ad", "p-adopt"), // already there: accepted again, the time moves
+  adopt("t-ad-root", "p-adopt"), adopt("t-ad-mis", "p-adopt"), adopt("t-ad-null", "p-adopt"), // another folder: refused
+  adopt("t-ad-wt", "p-arch"), // an archived project is still a destination, as in the original
+  adopt("t-ad-wt", "p-dest"), adopt("t-ad-gone", "p-gone"), adopt("t-ad-wt", "p-gone"), adopt("t-ad-wt", "p-missing"), adopt("t-ad-wt", "zzz"),
+  adopt("t-deleted", "p-arch"), adopt("t-queued", "p-arch"), adopt("t-req", "p-arch"), // deleted, unfinished work
+];
+const checks = [...moveChecks, ...dismissChecks, ...adoptChecks, cmd("thread.active.reorder", "t-settled-2", { orderKey: "s1" }), cmd("thread.pin.reorder", "t-settled-2", { orderKey: "s2" })];
 for (const t of live) {
   checks.push(
     cmd("thread.pin", t), cmd("thread.pin", t, { orderKey: "k1" }), cmd("thread.pin", t, { orderKey: "k2" }),
@@ -523,6 +538,8 @@ const moveResults = original.slice(0, moveChecks.length);
 if (!drift.length) console.log(`workspace moves: ${moveResults.length} match (${moveResults.filter((o) => o.ok).length} accepted, ${moveResults.filter((o) => o.err).length} refused)`);
 const dismissResults = original.slice(moveChecks.length, moveChecks.length + dismissChecks.length);
 if (!drift.length) console.log(`user input dismissals: ${dismissResults.length} match (${dismissResults.filter((o) => o.ok && !o.ok.replayed).length} accepted, ${dismissResults.filter((o) => o.ok?.replayed).length} replayed, ${dismissResults.filter((o) => o.err).length} refused)`);
+const adoptResults = original.slice(moveChecks.length + dismissChecks.length, moveChecks.length + dismissChecks.length + adoptChecks.length);
+if (!drift.length) console.log(`folder adoptions: ${adoptResults.length} match (${adoptResults.filter((o) => o.ok).length} accepted, ${adoptResults.filter((o) => o.err).length} refused)`);
 const [a, b] = [dump(dbA), dump(dbB)];
 for (const t of new Set([...Object.keys(a), ...Object.keys(b)])) {
   if (J(a[t]) === J(b[t])) continue;
