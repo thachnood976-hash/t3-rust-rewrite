@@ -8,3 +8,7 @@ authed/session-cookie.txt
 authed/inputs.jsonl
 # Junction to Vite+'s Node 26 (see README).
 .node26
+# Stray dirs created by tooling when HOME/APPDATA is unset (PowerShell module cache, AutoMode plugin data).
+/Microsoft/
+/undefined/
+/app/src/undefined/

@@ -12,6 +12,7 @@ Scope is local, self-hosted use only. Features dropped from the port are listed 
 
 - Git, and a POSIX shell (Git Bash on Windows) for the commands below.
 - A Rust toolchain through rustup (stable) with `cargo` and `clippy`.
+- On Windows, the Visual Studio C++ Build Tools (the "Desktop development with C++" workload). Cargo builds the bundled SQLite and the Node addons with `cl.exe` and `link.exe`, so see the Windows note under "Verify the setup".
 - [Vite+](https://viteplus.dev) (`vp`), which installs T3 Code's dependencies and provides Node 26.13.1. Run the original and the check scripts on that Node, not a system Node: the SQLite version and the recordings depend on it.
 - Optional: the [rust-anything](https://crates.io/crates/rust-anything) CLI or MCP server, which the per-unit `*-rs/` crates were built with.
 - Optional: a signed-in Claude Code CLI. You need it only to seed the logged-in HTTP fixture (see below).
@@ -44,6 +45,12 @@ Run these from the `t3code` root unless noted:
 ```sh
 (cd rust/app && cargo test && cargo clippy --all-targets)
 rust/.node26/node.exe rust/scripts/check-dispatch.mjs
+```
+
+On Windows, a plain shell does not have the C++ compiler on its `PATH`, and `cargo` fails with `cl.exe` or `link.exe` not found (the `vswhere.exe` warning before it is harmless). Load the Visual Studio environment in the same `cmd` call that runs cargo or a check script, because the scripts call `cargo test` themselves. Run this from `cmd` (PowerShell mangles the quotes and parentheses in the path), and adjust the path if your Build Tools are elsewhere:
+
+```bat
+cmd /c ""C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1 && cargo test --manifest-path rust\app\Cargo.toml && rust\.node26\node.exe rust\scripts\check-dispatch.mjs"
 ```
 
 Every `scripts/check-*.mjs` is a differential check: it runs the original and Rust on the same input and fails on any difference. The usage comment at the top of each script gives its exact command. Each unit crate (`*-rs/`) has its own `cargo test` and a recorded `cases.jsonl`.
