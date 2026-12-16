@@ -229,7 +229,7 @@ bg("t-bg-rb", [rolledBack, subagentItem("t-bg-rb", "item-br", "run-br1", 1, "pro
     pr("owner/d", 4, "manual", { endedWatch: ended }), pr("owner/e", 5, "stack-dismissed", { endedWatch: W("old5"), repositoryWebUrl: "https://github.com/owner/e" }),
     pr("owner/f", 6, "manual", { snapshot: { state: "open", title: "T", headBranch: "f1", baseBranch: "main", isDraft: false, updatedAt: null, syncedAt: T, checksState: "pending" } }), pr("owner/g", 7, "manual", { endedWatch: W("old7", { checksPending: true }) }),
     // Watches for the sync commands to read (all started at T).
-    pr("owner/k", 11, "manual", { watch: W("wk") }), pr("owner/l", 12, "manual", { watch: W("wl") }), pr("owner/m", 13, "manual", { watch: W("wm", { until: "merged" }) }),
+    pr("owner/k", 11, "manual", { watch: W("wk") }), pr("owner/l", 12, "manual", { watch: W("wl") }), pr("owner/m", 13, "manual", { watch: W("wm", { until: "merged" }) }), pr("owner/n", 14, "stack-dismissed", { watch: W("wn") }),
   ];
   seed.push({ commandId: "seed-pw", threadId: "t-pw", commandType: "thread.pull-request.link", acceptedAt: T, now: T, effects: [],
     events: [{ id: "ev-seed-pw", type: "thread.pull-request-synced", threadId: "t-pw", providerInstanceId: modelSelection.instanceId, occurredAt: T, payload: { ...stored, pullRequests } }] });
@@ -468,7 +468,7 @@ checks.push(watch("t-pw", 1, "owner/a"), watch("t-pw", 1, "owner/a"), watch("t-p
   watch("t-plain", 1, "owner/a", { link: { url: "https://github.com/owner/a/pull/1", source: "agent" } }),
   // Watch syncs (no wake, no other watches): a read keeps the watch's `until`; a push that cleared the checks
   // answer during the read keeps it cleared; a null watch ends it (with the finished state the sender gives, or
-  // the last saved one); a watch that started at another time, an ended one and an unknown link are refused.
+  // the last saved one); a watch that started at another time, an ended one, a dismissed stack link and an unknown link are refused.
   ...(() => {
     const SW = (head, extra = {}) => ({ startedAt: T, headSha: head, failedChecks: [], passed: false, passedChecks: [], remarksThrough: T, remarkIds: [], conflicting: false, wakes: 0, ...extra });
     const sync = (number, repository, extra = {}) => cmd("thread.pull-request-watch.sync", "t-pw", { host: "github.com", repository, number, startedAt: T, watch: SW("s"), ...extra });
@@ -477,7 +477,7 @@ checks.push(watch("t-pw", 1, "owner/a"), watch("t-pw", 1, "owner/a"), watch("t-p
       sync(3, "owner/c", { watch: SW("s3", { checksPending: true }), checksPendingBefore: true }), sync(3, "owner/c", { watch: SW("s4", { checksPending: true }) }),
       sync(3, "owner/c", { watch: SW("s5", { checksPending: false }), checksPendingBefore: true }), sync(3, "Owner/C", { host: "GitHub.com", watch: SW("s6", { passed: true }) }),
       sync(11, "owner/k", { watch: null }), sync(12, "owner/l", { watch: null, endedWatch: SW("final", { passed: true, passedChecks: ["build"] }) }),
-      sync(13, "owner/m", { startedAt: "2020-01-01T00:00:00.000Z" }), sync(13, "owner/m", { watch: SW("s7"), others: [] }), sync(11, "owner/k"), sync(4, "owner/d"), sync(99, "owner/zz"), sync(13, "owner/m", { watch: null }),
+      sync(13, "owner/m", { startedAt: "2020-01-01T00:00:00.000Z" }), sync(13, "owner/m", { watch: SW("s7"), others: [] }), sync(11, "owner/k"), sync(4, "owner/d"), sync(99, "owner/zz"), sync(14, "owner/n"), sync(13, "owner/m", { watch: null }),
     ];
   })(),
   // Archived but not settled: archive ends the watches, and only a stop is still allowed.
