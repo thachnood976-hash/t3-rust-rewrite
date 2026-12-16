@@ -503,6 +503,34 @@ pub fn plan_thread_update(command: &Value, thread: &Value, now_millis: i64, ctx:
             t.insert("updatedAt".into(), now);
             "thread.pull-request-synced"
         }
+        // The event carries the link, not the thread. Dispatch has checked that the link's watch started at
+        // `startedAt` and declined a wake and other watches, so the watch always changes.
+        "thread.pull-request-watch.sync" => {
+            use crate::projection_writer::pull_request_key;
+            let key = pull_request_key(command)?;
+            let mut links = t.get("pullRequests").and_then(Value::as_array).cloned().unwrap_or_default();
+            let same = |link: &Value| pull_request_key(link).as_deref() == Some(key.as_str());
+            let index = links.iter().position(|link| link["source"] != "stack-dismissed" && same(link))?;
+            let held = links[index].get("watch").filter(|w| !w.is_null())?.clone();
+            if held["startedAt"] != command["startedAt"] {
+                return None;
+            }
+            // `syncedPullRequestWatch`: a read in flight keeps `until`, and a push that cleared the answer meanwhile keeps it cleared.
+            let watch = command.get("watch").filter(|w| !w.is_null()).map(|w| {
+                let mut w = with_until(w.clone(), Some(held["until"].as_str().unwrap_or("checks")));
+                if command.get("checksPendingBefore").is_some() && held.get("checksPending").is_none() {
+                    w.as_object_mut().map(|o| o.remove("checksPending"));
+                }
+                w
+            });
+            let mut link = links[index].clone();
+            if watch.is_none() && let Some(ended) = command.get("endedWatch").filter(|w| !w.is_null()) {
+                link["watch"] = ended.clone();
+            }
+            links[index] = with_watch(&link, watch);
+            let payload = links.iter().find(|l| same(l))?.clone();
+            return Some(("thread.pull-request-link-updated", payload));
+        }
         // `withoutChecksAnswer` on every watch holding one; updatedAt stays. Dispatch drops an unchanged result.
         "thread.pull-request-watch.checks-reopen" => {
             let links = t.get("pullRequests").and_then(Value::as_array).cloned().unwrap_or_default();

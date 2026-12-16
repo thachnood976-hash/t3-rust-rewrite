@@ -228,6 +228,8 @@ bg("t-bg-rb", [rolledBack, subagentItem("t-bg-rb", "item-br", "run-br1", 1, "pro
     pr("owner/a", 1, "manual"), pr("owner/b", 2, "manual", { watch: W("w2") }), pr("owner/c", 3, "manual", { watch: W("w3", { until: "merged" }) }),
     pr("owner/d", 4, "manual", { endedWatch: ended }), pr("owner/e", 5, "stack-dismissed", { endedWatch: W("old5"), repositoryWebUrl: "https://github.com/owner/e" }),
     pr("owner/f", 6, "manual", { snapshot: { state: "open", title: "T", headBranch: "f1", baseBranch: "main", isDraft: false, updatedAt: null, syncedAt: T, checksState: "pending" } }), pr("owner/g", 7, "manual", { endedWatch: W("old7", { checksPending: true }) }),
+    // Watches for the sync commands to read (all started at T).
+    pr("owner/k", 11, "manual", { watch: W("wk") }), pr("owner/l", 12, "manual", { watch: W("wl") }), pr("owner/m", 13, "manual", { watch: W("wm", { until: "merged" }) }),
   ];
   seed.push({ commandId: "seed-pw", threadId: "t-pw", commandType: "thread.pull-request.link", acceptedAt: T, now: T, effects: [],
     events: [{ id: "ev-seed-pw", type: "thread.pull-request-synced", threadId: "t-pw", providerInstanceId: modelSelection.instanceId, occurredAt: T, payload: { ...stored, pullRequests } }] });
@@ -464,6 +466,20 @@ checks.push(watch("t-pw", 1, "owner/a"), watch("t-pw", 1, "owner/a"), watch("t-p
   watch("t-stop", 1, "owner/a", { link: { url: "https://github.com/owner/a/pull/1", source: "agent" } }), watch("t-stop", 1, "owner/a", { link: { url: "https://github.com/owner/a/pull/1", source: "manual" } }),
   watch("t-stop-cancelled", 1, "owner/a", { link: { url: "https://github.com/owner/a/pull/1", source: "agent" } }), watch("t-stop-old", 1, "owner/a", { link: { url: "https://github.com/owner/a/pull/1", source: "agent" } }),
   watch("t-plain", 1, "owner/a", { link: { url: "https://github.com/owner/a/pull/1", source: "agent" } }),
+  // Watch syncs (no wake, no other watches): a read keeps the watch's `until`; a push that cleared the checks
+  // answer during the read keeps it cleared; a null watch ends it (with the finished state the sender gives, or
+  // the last saved one); a watch that started at another time, an ended one and an unknown link are refused.
+  ...(() => {
+    const SW = (head, extra = {}) => ({ startedAt: T, headSha: head, failedChecks: [], passed: false, passedChecks: [], remarksThrough: T, remarkIds: [], conflicting: false, wakes: 0, ...extra });
+    const sync = (number, repository, extra = {}) => cmd("thread.pull-request-watch.sync", "t-pw", { host: "github.com", repository, number, startedAt: T, watch: SW("s"), ...extra });
+    return [
+      sync(3, "owner/c", { watch: SW("s1", { failedChecks: ["lint"] }) }), sync(3, "owner/c", { watch: SW("s2", { until: "checks" }) }),
+      sync(3, "owner/c", { watch: SW("s3", { checksPending: true }), checksPendingBefore: true }), sync(3, "owner/c", { watch: SW("s4", { checksPending: true }) }),
+      sync(3, "owner/c", { watch: SW("s5", { checksPending: false }), checksPendingBefore: true }), sync(3, "Owner/C", { host: "GitHub.com", watch: SW("s6", { passed: true }) }),
+      sync(11, "owner/k", { watch: null }), sync(12, "owner/l", { watch: null, endedWatch: SW("final", { passed: true, passedChecks: ["build"] }) }),
+      sync(13, "owner/m", { startedAt: "2020-01-01T00:00:00.000Z" }), sync(13, "owner/m", { watch: SW("s7"), others: [] }), sync(11, "owner/k"), sync(4, "owner/d"), sync(99, "owner/zz"), sync(13, "owner/m", { watch: null }),
+    ];
+  })(),
   // Archived but not settled: archive ends the watches, and only a stop is still allowed.
   cmd("thread.archive", "t-pw"), watch("t-pw", 1, "owner/a"), watch("t-pw", 2, "owner/b", { watching: false }));
 // checks-reopen: clears the checks answer a live watch holds (a new thread, watched with checksPending), a repeat
@@ -567,6 +583,9 @@ probes.push(watch("t-pw", 10, "g/r", { host: "gitlab.com", watching: false, link
   watch("t-legacy", 3, "o/legacy"), dismiss("t-dismiss", "rq-unresumable"));
 // A move that ends a live session (a probe of its background work) or leaves a departed thread stays with the original.
 probes.push(move("t-mv-live", "p-dest", null), move("t-mv-departing", "p-dest", null), move("t-mv-departed", "p-dest", null));
+// A sync that wakes the thread and one that reports other watches stay with the original.
+const syncProbe = (extra) => cmd("thread.pull-request-watch.sync", "t-pw", { host: "github.com", repository: "owner/c", number: 3, startedAt: T, watch: null, ...extra });
+probes.push(syncProbe({ wake: { messageId: "m-wake", text: "checks failed", notification: {} } }), syncProbe({ others: [{ host: "github.com", repository: "owner/k", number: 11, startedAt: T, watch: null }] }));
 const probed = rustRun(dbC, "probe", probes.map((command) => ({ command, eventIds: ["unused"], eventTimes: [], receiptTime: Date.parse(T) })));
 const notDeclined = probed.filter((r) => !r.declined);
 const probeUnchanged = J(dump(dbC)) === probeBefore;

@@ -53,11 +53,11 @@ pub struct Dispatched {
     pub replayed: bool,
 }
 
-pub const FLAG_COMMANDS: [&str; 26] = [
+pub const FLAG_COMMANDS: [&str; 27] = [
     "thread.archive", "thread.settle", "thread.unarchive", "thread.unsettle", "thread.auto-settle.set", "thread.pin", "thread.unpin", "thread.pin.reorder",
     "thread.active.reorder", "thread.tag.set", "thread.interaction-mode.set", "thread.mark-unread", "thread.runtime-mode.set", "thread.tool-overrides.set",
     "thread.metadata.update", "thread.visit", "thread.issue.link", "thread.issue.unlink", "thread.pull-request.link", "thread.pull-request.unlink",
-    "thread.title.regeneration.complete", "thread.pull-request.watch", "thread.user-input.dismiss", "thread.workspace.move", "thread.project.adopt-folder", "thread.pull-request-watch.checks-reopen",
+    "thread.title.regeneration.complete", "thread.pull-request.watch", "thread.user-input.dismiss", "thread.workspace.move", "thread.project.adopt-folder", "thread.pull-request-watch.checks-reopen", "thread.pull-request-watch.sync",
 ];
 
 /// A caller's `DispatchModeLimit` (MCP tools). The administrator's ceiling is not ported (ADR-031).
@@ -640,6 +640,9 @@ fn mutate<'a>(
         return adopt_folder(db, command, &thread, clock, events, next_id);
     }
     let refuse = |cause: String| -> Result<(), DispatchError> { Err(DispatchError::Refused(cause.trim().to_owned())) };
+    if kind == "thread.pull-request-watch.sync" && let Some(cause) = watch_sync_refusal(command, &thread)? {
+        return refuse(cause);
+    }
     if let Some(cause) = refusal(db, command, &thread)? {
         return refuse(cause);
     }
@@ -780,7 +783,7 @@ fn mutate<'a>(
         return Ok(());
     }
     events.push(json!({
-        "id": next_id()?, "type": event_type, "threadId": thread_id, "providerInstanceId": updated["providerInstanceId"],
+        "id": next_id()?, "type": event_type, "threadId": thread_id, "providerInstanceId": if event_type == "thread.pull-request-link-updated" { &thread["providerInstanceId"] } else { &updated["providerInstanceId"] },
         "occurredAt": now, "payload": updated,
     }));
     if kind == "thread.metadata.update" || kind == "thread.title.regeneration.complete" {
@@ -934,6 +937,26 @@ fn adopt_folder<'a>(
         "occurredAt": now, "payload": payload,
     }));
     Ok(())
+}
+
+/// `dispatchPullRequestWatchSync`'s own check, before the thread mutation's: the link's watch must still be the one
+/// that was read. A wake, other watches, legacy links and other hosts' keys go to the original.
+fn watch_sync_refusal(command: &Value, thread: &Value) -> Result<Option<String>, DispatchError> {
+    use crate::projection_writer::pull_request_key;
+    let set = |key: &str| thread.get(key).is_some_and(|v| !v.is_null());
+    let links = match thread.get("pullRequests") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(links) => links.as_array().ok_or(DispatchError::Declined("pull requests"))?.clone(),
+    };
+    let Some(key) = pull_request_key(command) else { return Err(DispatchError::Declined("pull request host")) };
+    if set("linkedPullRequest") || set("branchPullRequest") || links.iter().any(|l| pull_request_key(l).is_none()) {
+        return Err(DispatchError::Declined("pull request host"));
+    }
+    if command.get("wake").is_some_and(|w| !w.is_null()) || command["others"].as_array().is_some_and(|o| !o.is_empty()) {
+        return Err(DispatchError::Declined("watch wake"));
+    }
+    let held = links.iter().find(|l| l["source"] != "stack-dismissed" && pull_request_key(l).as_deref() == Some(key.as_str())).and_then(|l| l["watch"].get("startedAt"));
+    Ok((held != command.get("startedAt")).then(|| "The pull request watch ended or its thread settled while it was read.".to_owned()))
 }
 
 /// `threadToolOverridesEqual`: equal whatever the key order; absent and empty read alike.
