@@ -53,11 +53,12 @@ pub struct Dispatched {
     pub replayed: bool,
 }
 
-pub const FLAG_COMMANDS: [&str; 27] = [
+pub const FLAG_COMMANDS: [&str; 29] = [
     "thread.archive", "thread.settle", "thread.unarchive", "thread.unsettle", "thread.auto-settle.set", "thread.pin", "thread.unpin", "thread.pin.reorder",
     "thread.active.reorder", "thread.tag.set", "thread.interaction-mode.set", "thread.mark-unread", "thread.runtime-mode.set", "thread.tool-overrides.set",
     "thread.metadata.update", "thread.visit", "thread.issue.link", "thread.issue.unlink", "thread.pull-request.link", "thread.pull-request.unlink",
     "thread.title.regeneration.complete", "thread.pull-request.watch", "thread.user-input.dismiss", "thread.workspace.move", "thread.project.adopt-folder", "thread.pull-request-watch.checks-reopen", "thread.pull-request-watch.sync",
+    "thread.pull-request-link.sync", "thread.pull-request.sync",
 ];
 
 /// A caller's `DispatchModeLimit` (MCP tools). The administrator's ceiling is not ported (ADR-031).
@@ -221,9 +222,23 @@ fn refusal(db: &Connection, command: &Value, thread: &Value) -> Result<Option<St
     if kind == "thread.unarchive" && !set("archivedAt") {
         return Ok(Some(format!("Thread {id} is not archived.")));
     }
-    let needs_live = ["thread.settle", "thread.unsettle", "thread.auto-settle.set", "thread.pin", "thread.unpin", "thread.pin.reorder", "thread.active.reorder"];
+    let needs_live = ["thread.settle", "thread.unsettle", "thread.auto-settle.set", "thread.pin", "thread.unpin", "thread.pin.reorder", "thread.active.reorder", "thread.pull-request.sync"];
     if needs_live.contains(&kind) && set("archivedAt") {
         return Ok(Some(format!("Thread {id} is archived.")));
+    }
+    if kind == "thread.pull-request.sync" {
+        // A replacing legacy link rewrites pullRequests by legacy keys, which Rust does not read.
+        if command.get("linkedPullRequest").is_some() {
+            return Err(DispatchError::Declined("legacy link rewrite"));
+        }
+        let root = crate::project_commit::get_project(db, command["projectId"].as_str().unwrap_or_default(), false).map_err(sql_failure)?.and_then(|p| p["workspaceRoot"].as_str().map(str::to_owned));
+        let (expected, stored) = (&command["expected"], |key: &str| thread.get(key).cloned().unwrap_or(Value::Null));
+        if root.as_deref() != expected["workspaceRoot"].as_str()
+            || thread["projectId"] != command["projectId"]
+            || ["branch", "worktreePath", "linkedPullRequest", "branchPullRequest"].iter().any(|key| stored(key) != expected[*key])
+        {
+            return Ok(Some(format!("Thread {id} changed before pull request discovery.")));
+        }
     }
     if kind == "thread.pin.reorder" && !set("pinnedAt") {
         return Ok(Some(format!("Thread {id} is not pinned and cannot be reordered.")));
@@ -660,7 +675,7 @@ fn mutate<'a>(
             return Err(DispatchError::Declined("session detach"));
         }
     }
-    if kind == "thread.pull-request.link" || kind == "thread.pull-request.unlink" || kind == "thread.pull-request.watch" {
+    if kind == "thread.pull-request.link" || kind == "thread.pull-request.unlink" || kind == "thread.pull-request.watch" || kind == "thread.pull-request-link.sync" {
         // shortcut: pull request identity reads URLs through every host's parser; only GitHub's
         // (and URL-less keys) is ported, and legacy single links read the legacy key rules. Port
         // the rest with the source-control hosts (cut-over phase 4).
@@ -778,9 +793,12 @@ fn mutate<'a>(
     let now_millis = clock(events.len());
     let now = iso(now_millis).ok_or(DispatchError::Declined("clock"))?;
     let (event_type, updated) = plan_thread_update(command, &thread, now_millis, &ctx).ok_or(DispatchError::Declined("reducer"))?;
-    // The original emits nothing when checks-reopen changes nothing.
+    // The original emits nothing when checks-reopen changes nothing; a link sync of a link the thread lacks is refused.
     if kind == "thread.pull-request-watch.checks-reopen" && updated == thread {
         return Ok(());
+    }
+    if kind == "thread.pull-request-link.sync" && updated == thread {
+        return refuse("Command produced no domain events.".into());
     }
     events.push(json!({
         "id": next_id()?, "type": event_type, "threadId": thread_id, "providerInstanceId": if event_type == "thread.pull-request-link-updated" { &thread["providerInstanceId"] } else { &updated["providerInstanceId"] },

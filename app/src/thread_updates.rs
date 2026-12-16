@@ -531,6 +531,35 @@ pub fn plan_thread_update(command: &Value, thread: &Value, now_millis: i64, ctx:
             let payload = links.iter().find(|l| same(l))?.clone();
             return Some(("thread.pull-request-link-updated", payload));
         }
+        // The event carries the link. A link the thread lacks changes nothing: dispatch then refuses it.
+        "thread.pull-request-link.sync" => {
+            use crate::projection_writer::{pull_request_key, pull_request_repository};
+            let links = t.get("pullRequests").and_then(Value::as_array).cloned().unwrap_or_default();
+            let (host, repository) = pull_request_repository(command)?;
+            let key = pull_request_key(command)?;
+            let same = |link: &Value| pull_request_key(link).as_deref() == Some(key.as_str());
+            let Some(existing) = links.iter().position(&same) else { return Some(("thread.pull-request-synced", Value::Object(t))) };
+            // An older spelling of the key takes the canonical one; the host's own address, when sent, replaces the link's.
+            let (kept, mut folded) = fold_duplicates_into(existing, &links);
+            let link = &mut folded[kept];
+            link["host"] = json!(host);
+            link["repository"] = json!(repository);
+            if let Some(url) = command.get("url") {
+                link["url"] = url.clone();
+            }
+            link["snapshot"] = command["snapshot"].clone();
+            link["stack"] = command["stack"].clone();
+            let payload = folded.iter().find(|l| same(l))?.clone();
+            return Some(("thread.pull-request-link-updated", payload));
+        }
+        // Dispatch has checked what the discovery expected, and declined a `linkedPullRequest` (it rewrites pullRequests by legacy keys).
+        "thread.pull-request.sync" => {
+            if command.get("linkedPullRequest").is_some() {
+                return None;
+            }
+            t.insert("branchPullRequest".into(), command["branchPullRequest"].clone());
+            "thread.pull-request-synced"
+        }
         // `withoutChecksAnswer` on every watch holding one; updatedAt stays. Dispatch drops an unchanged result.
         "thread.pull-request-watch.checks-reopen" => {
             let links = t.get("pullRequests").and_then(Value::as_array).cloned().unwrap_or_default();

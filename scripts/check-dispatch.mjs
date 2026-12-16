@@ -20,13 +20,15 @@ const cmd = (type, threadId, extra = {}) => ({ type, commandId: `c${++n}`, threa
 const create = (threadId) => cmd("thread.create", threadId, { projectId: "project-1", title: threadId, modelSelection, runtimeMode: "full-access", interactionMode: "default", branch: null, worktreePath: null, createdBy: "user", creationSource: "web" });
 
 // Setup, original only: threads in the states the checks need.
-const threads = ["t-plain", "t-pinned", "t-settled", "t-archived", "t-deleted", "t-tagged", "t-settled-2", "t-busy", "t-queued", "t-cohort", "t-prep", "t-link", "t-queue2", "t-ask", "t-block", "t-typed", "t-wake", "t-tool", "t-cohort2", "t-bg", "t-bg-sub", "t-bg-aw", "t-bg-free", "t-bg-rb", "t-bg-tool", "t-att", "t-cohort3", "t-acp", "t-req", "t-msg", "t-pr", "t-legacy", "t-pw", "t-stop", "t-stop-cancelled", "t-stop-old"];
+const threads = ["t-plain", "t-pinned", "t-settled", "t-archived", "t-deleted", "t-tagged", "t-settled-2", "t-busy", "t-queued", "t-cohort", "t-prep", "t-link", "t-queue2", "t-ask", "t-block", "t-typed", "t-wake", "t-tool", "t-cohort2", "t-bg", "t-bg-sub", "t-bg-aw", "t-bg-free", "t-bg-rb", "t-bg-tool", "t-att", "t-cohort3", "t-acp", "t-req", "t-msg", "t-pr", "t-legacy", "t-pw", "t-stop", "t-stop-cancelled", "t-stop-old", "t-ls"];
 const setup = [
   ...threads.map(create),
   ...["t-dismiss", "t-dismiss-child", "t-dismiss-native"].map(create),
   // Workspace moves: threads with a branch to clear, one already in a worktree, and ones made unmovable below.
   ...["t-mv", "t-mv-same", "t-mv-sub", "t-mv-pending", "t-mv-failed", "t-mv-departing", "t-mv-departed", "t-mv-cp", "t-mv-live"].map(create),
   { ...create("t-mv-wt"), worktreePath: dir },
+  // Pull request discovery: threads in a real project (project-1 is not one), one of them settled.
+  { ...create("t-disc"), projectId: "p-dest" }, { ...create("t-disc-settled"), projectId: "p-dest" }, cmd("thread.settle", "t-disc-settled"), { ...create("t-disc-archived"), projectId: "p-dest" }, cmd("thread.archive", "t-disc-archived"),
   ...["t-mv", "t-mv-same", "t-mv-wt"].map((t) => cmd("thread.metadata.update", t, { branch: "feat/mv" })),
   // Folder adoption: a worktree in the destination's folder, another folder, an archived project's folder, and none.
   { ...create("t-ad"), worktreePath: join(dir, "adopt") }, { ...create("t-ad-mis"), worktreePath: join(dir, "elsewhere") },
@@ -214,6 +216,21 @@ bg("t-bg-rb", [rolledBack, subagentItem("t-bg-rb", "item-br", "run-br1", 1, "pro
   ];
   seed.push({ commandId: "seed-pr", threadId: "t-pr", commandType: "thread.pull-request.link", acceptedAt: T, now: T, effects: [],
     events: [{ id: "ev-seed-pr", type: "thread.pull-request-synced", threadId: "t-pr", providerInstanceId: modelSelection.instanceId, occurredAt: T, payload: { ...stored, pullRequests } }] });
+}
+// Links for the link syncs: spellings of one key (one is kept), a stack member with layers, a dismissed link, a watched link.
+{
+  const db = new DatabaseSync(dbA, { readOnly: true });
+  const stored = JSON.parse(db.prepare("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = 't-ls'").get().payload_json);
+  db.close();
+  const W = (head) => ({ startedAt: T, headSha: head, failedChecks: [], passed: false, passedChecks: [], remarksThrough: T, remarkIds: [], conflicting: false, wakes: 0 });
+  const pr = (host, repository, number, source, extra = {}) => ({ host, repository, number, url: `https://github.com/${repository.toLowerCase()}/pull/${number}`, source, linkedAt: T, snapshot: null, stack: null, ...extra });
+  const layers = { kind: "native", id: "stack-1", number: 3, url: "https://github.com/owner/c/pull/3", base: "main", layers: [{ number: 3, headBranch: "c1", state: "open" }, { number: 4, headBranch: "c2", state: "open" }] };
+  const pullRequests = [
+    pr("github.com", "owner/x", 1, "manual"), pr("GitHub.com", "Owner/X", 1, "manual", { watch: W("e2") }), pr("github.com", "owner/c", 3, "manual", { stack: layers }),
+    pr("github.com", "owner/f", 6, "stack-dismissed"), pr("github.com", "owner/a", 9, "manual", { watch: W("wa") }), pr("GitHub.com", "Owner/S", 7, "manual"),
+  ];
+  seed.push({ commandId: "seed-ls", threadId: "t-ls", commandType: "thread.pull-request.link", acceptedAt: T, now: T, effects: [],
+    events: [{ id: "ev-seed-ls", type: "thread.pull-request-synced", threadId: "t-ls", providerInstanceId: modelSelection.instanceId, occurredAt: T, payload: { ...stored, pullRequests } }] });
 }
 // Links for the watch commands: plain, watching (until checks and merged), a finished watch to restore,
 // a dismissed link with a finished watch and a web URL, a link whose snapshot has checks pending.
@@ -486,6 +503,26 @@ checks.push(watch("t-pw", 1, "owner/a"), watch("t-pw", 1, "owner/a"), watch("t-p
 // finds none and emits nothing; an archived thread (its watches ended), a deleted one and a plain one are unchanged.
 const reopen = (t) => cmd("thread.pull-request-watch.checks-reopen", t);
 checks.push(create("t-reopen"), watch("t-reopen", 9, "owner/i", { link: { url: "https://github.com/owner/i/pull/9", source: "manual" }, checksPending: true }), reopen("t-reopen"), reopen("t-reopen"), reopen("t-plain"), reopen("t-pw"), reopen("t-deleted"), reopen("t-archived"));
+// Link syncs: the host's read of a link (snapshot, stack, its own address), a spelling of the key brought to the
+// canonical one, a dismissed or watched link, a link the thread lacks (refused: no event), a deleted thread. Then discovery
+// of the branch's pull request: what it expected must still hold (branch, worktree, legacy links, the project and its
+// folder), an archived or deleted thread is refused, a settled one is not, and the stored branch pull request is
+// replaced or cleared.
+{
+  const snap = { state: "open", title: "T", headBranch: "f1", baseBranch: "main", isDraft: false, updatedAt: null, syncedAt: T, checksState: "pending" };
+  const stack = { kind: "native", id: "stack-9", number: 3, url: "https://github.com/owner/c/pull/3", base: "main", layers: [{ number: 3, headBranch: "c1", state: "open" }] };
+  const lsync = (number, repository, extra = {}) => cmd("thread.pull-request-link.sync", "t-ls", { host: "github.com", repository, number, snapshot: snap, stack: null, ...extra });
+  const root = dir;
+  const discover = (t, branchPullRequest, expected = {}, extra = {}) => cmd("thread.pull-request.sync", t, { projectId: "p-dest", snapshotSequence: 0, expected: { workspaceRoot: root, branch: null, worktreePath: null, linkedPullRequest: null, branchPullRequest: null, ...expected }, branchPullRequest, ...extra });
+  const branch = { projectId: "project-1", repository: "owner/br", number: 5, url: "https://github.com/owner/br/pull/5" };
+  checks.push(lsync(1, "owner/x"), lsync(1, "Owner/X", { host: "GitHub.com", snapshot: { ...snap, state: "merged" } }), lsync(3, "owner/c", { stack }), lsync(3, "owner/c", { url: "https://github.com/owner/c/pull/3?via=host", stack: null }),
+    lsync(6, "owner/f"), lsync(9, "owner/a"), lsync(99, "owner/zz"), lsync(1, "owner/x", { stack: null }), lsync(7, "owner/s"),
+    cmd("thread.pull-request-link.sync", "t-deleted", { host: "github.com", repository: "owner/a", number: 1, snapshot: snap, stack: null }),
+    discover("t-disc", branch), discover("t-disc", branch), discover("t-disc", null), discover("t-disc", null, { branchPullRequest: branch }), discover("t-disc", null),
+    discover("t-disc", branch, { branch: "main" }), discover("t-disc", branch, { worktreePath: root }), discover("t-disc", branch, { linkedPullRequest: branch }), discover("t-disc", branch, { workspaceRoot: root + "-other" }),
+    discover("t-disc", branch, {}, { projectId: "project-1" }), discover("t-disc", branch, {}, { projectId: "p-missing" }), discover("t-disc", branch, {}, { projectId: "p-gone" }),
+    discover("t-disc-settled", branch), discover("t-disc-archived", branch), discover("t-archived", branch), discover("t-deleted", branch));
+}
 // A caller's mode limit (MCP tools) is rechecked against the thread's modes after the receipt check;
 // its refusal records no receipt, so the same command passes once the limit allows it.
 const limited = (t, runtimeMode, interactionMode, id) => ({ ...cmd("thread.tag.set", t, { tag: "limit", tagged: true }), ...(id ? { commandId: id } : {}), limit: { runtimeMode, interactionMode } });
@@ -586,6 +623,8 @@ probes.push(move("t-mv-live", "p-dest", null), move("t-mv-departing", "p-dest", 
 // A sync that wakes the thread and one that reports other watches stay with the original.
 const syncProbe = (extra) => cmd("thread.pull-request-watch.sync", "t-pw", { host: "github.com", repository: "owner/c", number: 3, startedAt: T, watch: null, ...extra });
 probes.push(syncProbe({ wake: { messageId: "m-wake", text: "checks failed", notification: {} } }), syncProbe({ others: [{ host: "github.com", repository: "owner/k", number: 11, startedAt: T, watch: null }] }));
+// A discovery that replaces the legacy link rewrites links by legacy keys: it stays with the original.
+probes.push(cmd("thread.pull-request.sync", "t-disc", { projectId: "p-dest", snapshotSequence: 0, expected: { workspaceRoot: dir, branch: null, worktreePath: null, linkedPullRequest: null, branchPullRequest: null }, branchPullRequest: null, linkedPullRequest: { projectId: "project-1", repository: "o/r", number: 1, url: "https://github.com/o/r/pull/1" } }));
 const probed = rustRun(dbC, "probe", probes.map((command) => ({ command, eventIds: ["unused"], eventTimes: [], receiptTime: Date.parse(T) })));
 const notDeclined = probed.filter((r) => !r.declined);
 const probeUnchanged = J(dump(dbC)) === probeBefore;
