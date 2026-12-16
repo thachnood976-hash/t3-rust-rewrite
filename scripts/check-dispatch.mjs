@@ -466,6 +466,10 @@ checks.push(watch("t-pw", 1, "owner/a"), watch("t-pw", 1, "owner/a"), watch("t-p
   watch("t-plain", 1, "owner/a", { link: { url: "https://github.com/owner/a/pull/1", source: "agent" } }),
   // Archived but not settled: archive ends the watches, and only a stop is still allowed.
   cmd("thread.archive", "t-pw"), watch("t-pw", 1, "owner/a"), watch("t-pw", 2, "owner/b", { watching: false }));
+// checks-reopen: clears the checks answer a live watch holds (a new thread, watched with checksPending), a repeat
+// finds none and emits nothing; an archived thread (its watches ended), a deleted one and a plain one are unchanged.
+const reopen = (t) => cmd("thread.pull-request-watch.checks-reopen", t);
+checks.push(create("t-reopen"), watch("t-reopen", 9, "owner/i", { link: { url: "https://github.com/owner/i/pull/9", source: "manual" }, checksPending: true }), reopen("t-reopen"), reopen("t-reopen"), reopen("t-plain"), reopen("t-pw"), reopen("t-deleted"), reopen("t-archived"));
 // A caller's mode limit (MCP tools) is rechecked against the thread's modes after the receipt check;
 // its refusal records no receipt, so the same command passes once the limit allows it.
 const limited = (t, runtimeMode, interactionMode, id) => ({ ...cmd("thread.tag.set", t, { tag: "limit", tagged: true }), ...(id ? { commandId: id } : {}), limit: { runtimeMode, interactionMode } });

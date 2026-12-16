@@ -53,11 +53,11 @@ pub struct Dispatched {
     pub replayed: bool,
 }
 
-pub const FLAG_COMMANDS: [&str; 25] = [
+pub const FLAG_COMMANDS: [&str; 26] = [
     "thread.archive", "thread.settle", "thread.unarchive", "thread.unsettle", "thread.auto-settle.set", "thread.pin", "thread.unpin", "thread.pin.reorder",
     "thread.active.reorder", "thread.tag.set", "thread.interaction-mode.set", "thread.mark-unread", "thread.runtime-mode.set", "thread.tool-overrides.set",
     "thread.metadata.update", "thread.visit", "thread.issue.link", "thread.issue.unlink", "thread.pull-request.link", "thread.pull-request.unlink",
-    "thread.title.regeneration.complete", "thread.pull-request.watch", "thread.user-input.dismiss", "thread.workspace.move", "thread.project.adopt-folder",
+    "thread.title.regeneration.complete", "thread.pull-request.watch", "thread.user-input.dismiss", "thread.workspace.move", "thread.project.adopt-folder", "thread.pull-request-watch.checks-reopen",
 ];
 
 /// A caller's `DispatchModeLimit` (MCP tools). The administrator's ceiling is not ported (ADR-031).
@@ -344,7 +344,7 @@ pub fn dispatch_thread_command(
         commit_rejected_command(db, command_id, thread_id, kind, &at, &cause).map_err(commit_failure)?;
         return Err(e);
     }
-    if kind == "thread.visit" && events.is_empty() {
+    if (kind == "thread.visit" || kind == "thread.pull-request-watch.checks-reopen") && events.is_empty() {
         return receipt_only(db, command, clock);
     }
     // Archive takes the live side chats; unarchive restores those this parent's archive took.
@@ -670,6 +670,10 @@ fn mutate<'a>(
             return Err(DispatchError::Declined("pull request host"));
         }
     }
+    // shortcut: checks-reopen reads a legacy single link too; declined until the legacy key rules are ported.
+    if kind == "thread.pull-request-watch.checks-reopen" && thread.get("linkedPullRequest").is_some_and(|v| !v.is_null()) {
+        return Err(DispatchError::Declined("pull request host"));
+    }
     let mut move_changed = false;
     if kind == "thread.workspace.move" {
         if let Some(cause) = workspace_move_refusal(db, command, &thread, thread_id)? {
@@ -771,6 +775,10 @@ fn mutate<'a>(
     let now_millis = clock(events.len());
     let now = iso(now_millis).ok_or(DispatchError::Declined("clock"))?;
     let (event_type, updated) = plan_thread_update(command, &thread, now_millis, &ctx).ok_or(DispatchError::Declined("reducer"))?;
+    // The original emits nothing when checks-reopen changes nothing.
+    if kind == "thread.pull-request-watch.checks-reopen" && updated == thread {
+        return Ok(());
+    }
     events.push(json!({
         "id": next_id()?, "type": event_type, "threadId": thread_id, "providerInstanceId": updated["providerInstanceId"],
         "occurredAt": now, "payload": updated,

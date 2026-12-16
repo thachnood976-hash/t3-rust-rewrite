@@ -503,6 +503,24 @@ pub fn plan_thread_update(command: &Value, thread: &Value, now_millis: i64, ctx:
             t.insert("updatedAt".into(), now);
             "thread.pull-request-synced"
         }
+        // `withoutChecksAnswer` on every watch holding one; updatedAt stays. Dispatch drops an unchanged result.
+        "thread.pull-request-watch.checks-reopen" => {
+            let links = t.get("pullRequests").and_then(Value::as_array).cloned().unwrap_or_default();
+            let answered = |link: &Value| link["watch"].get("checksPending").is_some_and(|v| !v.is_null());
+            if links.iter().any(answered) {
+                let reopened = links
+                    .into_iter()
+                    .map(|mut link| {
+                        if answered(&link) {
+                            link["watch"].as_object_mut().map(|w| w.remove("checksPending"));
+                        }
+                        link
+                    })
+                    .collect();
+                t.insert("pullRequests".into(), Value::Array(reopened));
+            }
+            "thread.pull-request-synced"
+        }
         // Dispatch declines legacy single links, branch pull requests and other hosts' URLs first.
         "thread.pull-request.watch" => {
             use crate::projection_writer::{pull_request_key, pull_request_repository};
