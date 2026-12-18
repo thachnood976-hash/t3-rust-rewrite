@@ -53,12 +53,12 @@ pub struct Dispatched {
     pub replayed: bool,
 }
 
-pub const FLAG_COMMANDS: [&str; 29] = [
+pub const FLAG_COMMANDS: [&str; 30] = [
     "thread.archive", "thread.settle", "thread.unarchive", "thread.unsettle", "thread.auto-settle.set", "thread.pin", "thread.unpin", "thread.pin.reorder",
     "thread.active.reorder", "thread.tag.set", "thread.interaction-mode.set", "thread.mark-unread", "thread.runtime-mode.set", "thread.tool-overrides.set",
     "thread.metadata.update", "thread.visit", "thread.issue.link", "thread.issue.unlink", "thread.pull-request.link", "thread.pull-request.unlink",
     "thread.title.regeneration.complete", "thread.pull-request.watch", "thread.user-input.dismiss", "thread.workspace.move", "thread.project.adopt-folder", "thread.pull-request-watch.checks-reopen", "thread.pull-request-watch.sync",
-    "thread.pull-request-link.sync", "thread.pull-request.sync",
+    "thread.pull-request-link.sync", "thread.pull-request.sync", "thread.link-origin.adopt",
 ];
 
 /// A caller's `DispatchModeLimit` (MCP tools). The administrator's ceiling is not ported (ADR-031).
@@ -655,6 +655,9 @@ fn mutate<'a>(
         return adopt_folder(db, command, &thread, clock, events, next_id);
     }
     let refuse = |cause: String| -> Result<(), DispatchError> { Err(DispatchError::Refused(cause.trim().to_owned())) };
+    if kind == "thread.link-origin.adopt" {
+        return link_origin_adopt(command, &thread, clock, events, next_id);
+    }
     if kind == "thread.pull-request-watch.sync" && let Some(cause) = watch_sync_refusal(command, &thread)? {
         return refuse(cause);
     }
@@ -949,6 +952,31 @@ fn adopt_folder<'a>(
     let mut payload = thread.clone();
     payload["projectId"] = json!(project_id);
     payload["worktreePath"] = Value::Null;
+    payload["updatedAt"] = json!(now);
+    events.push(json!({
+        "id": next_id()?, "type": "thread.metadata-updated", "threadId": thread_id, "providerInstanceId": thread["providerInstanceId"],
+        "occurredAt": now, "payload": payload,
+    }));
+    Ok(())
+}
+
+/// `dispatchThreadLinkOriginAdopt`: lifts the fence from a thread moved here over a link. A thread without an origin,
+/// or one already adopted, changes nothing, which the original refuses as producing no events.
+fn link_origin_adopt<'a>(
+    command: &Value, thread: &Value, clock: &mut dyn FnMut(usize) -> i64, events: &mut Vec<Value>,
+    next_id: &mut impl FnMut() -> Result<&'a str, DispatchError>,
+) -> Result<(), DispatchError> {
+    let thread_id = command["threadId"].as_str().unwrap_or_default();
+    if thread.get("deletedAt").is_some_and(|v| !v.is_null()) {
+        return Err(DispatchError::Refused(format!("Thread {thread_id} is deleted.")));
+    }
+    let origin = thread.get("linkOrigin").filter(|v| !v.is_null()).filter(|origin| origin["adopted"] != true);
+    let Some(origin) = origin else {
+        return Err(DispatchError::Refused("Command produced no domain events.".into()));
+    };
+    let now = iso(clock(events.len())).ok_or(DispatchError::Declined("clock"))?;
+    let mut payload = thread.clone();
+    payload["linkOrigin"] = with(origin, &[("adopted", json!(true))]);
     payload["updatedAt"] = json!(now);
     events.push(json!({
         "id": next_id()?, "type": "thread.metadata-updated", "threadId": thread_id, "providerInstanceId": thread["providerInstanceId"],

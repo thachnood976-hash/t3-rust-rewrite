@@ -40,6 +40,11 @@ const setup = [
   cmd("thread.delete", "t-deleted"),
   cmd("thread.tag.set", "t-tagged", { tag: "bug", tagged: true }),
   cmd("thread.metadata.update", "t-legacy", { linkedPullRequest: { projectId: "project-1", repository: "o/legacy", number: 3, url: "https://github.com/o/legacy/pull/3" } }),
+  // Moved-here threads: one not yet adopted, one adopted, one with no origin, one deleted, one archived.
+  { ...create("t-lo"), linkOrigin: { sessionId: "s-lo", label: "laptop" } },
+  { ...create("t-lo-full"), linkOrigin: { sessionId: "s-lo", label: "laptop", access: "full-access", adopted: true } },
+  { ...create("t-lo-arch"), linkOrigin: { sessionId: "s-arch", label: "desk" } }, cmd("thread.archive", "t-lo-arch"),
+  { ...create("t-lo-del"), linkOrigin: { sessionId: "s-del", label: "phone" } }, cmd("thread.delete", "t-lo-del"),
 ];
 // Side chats of t-parent: one live, one archived before the parent, one deleted, one with a running
 // delegated task.
@@ -543,6 +548,10 @@ const first = cmd("thread.pin", "t-plain");
 checks.push(first, { ...first }, { ...first, threadId: "t-tagged" });
 const rejected = cmd("thread.unarchive", "t-plain");
 checks.push(rejected, { ...rejected });
+// Adoption lifts the fence once; a retry replays it, and an adopted, origin-less, deleted or missing thread is refused.
+const adopt_ = (threadId) => cmd("thread.link-origin.adopt", threadId);
+const adoptFirst = adopt_("t-lo");
+checks.push(adoptFirst, { ...adoptFirst }, adopt_("t-lo"), adopt_("t-lo-full"), adopt_("t-plain"), adopt_("t-lo-arch"), adopt_("t-lo-del"));
 const original = await run(dbA, checks);
 
 // What the original did: its clock and event ids per command.
